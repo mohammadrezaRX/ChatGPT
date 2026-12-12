@@ -904,3 +904,176 @@ namespace MultiplayerCampaignRebuildLayer
         }
     }
 }
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    internal static class MpcClientMapMotion
+    {
+        private sealed class Track
+        {
+            public Vec2 Target;
+            public Vec2 Velocity;
+            public bool OnLand;
+            public bool Gliding;
+        }
+
+        private static readonly Dictionary<MobileParty, Track> Tracks =
+            new Dictionary<MobileParty, Track>();
+        private static readonly List<MobileParty> Gliding =
+            new List<MobileParty>();
+
+        private static float _snapshotInterval = 0.25f;
+
+        public static void Place(
+            MobileParty party,
+            float x,
+            float y,
+            bool onLand)
+        {
+            if (party == null || !party.IsActive ||
+                float.IsNaN(x) || float.IsInfinity(x) ||
+                float.IsNaN(y) || float.IsInfinity(y))
+                return;
+
+            Vec2 target = new Vec2(x, y);
+            CampaignVec2 current = party.Position;
+            Vec2 currentVector = current.ToVec2();
+            Vec2 delta = target - currentVector;
+            float distance = delta.Length;
+
+            Track track;
+            if (!Tracks.TryGetValue(party, out track))
+            {
+                track = new Track();
+                Tracks[party] = track;
+            }
+
+            track.Target = target;
+            track.OnLand = onLand;
+
+            if (distance < 0.0001f)
+            {
+                track.Velocity = Vec2.Zero;
+                return;
+            }
+
+            if (distance > 5f || !party.IsVisible ||
+                party.CurrentSettlement != null || party.MapEvent != null)
+            {
+                party.Position = new CampaignVec2(target, onLand);
+                track.Velocity = Vec2.Zero;
+                track.Gliding = false;
+                Gliding.Remove(party);
+                return;
+            }
+
+            track.Velocity = delta / _snapshotInterval;
+            if (!track.Gliding)
+            {
+                track.Gliding = true;
+                Gliding.Add(party);
+            }
+        }
+
+        public static void Tick(float dt)
+        {
+            float safeDt = Math.Max(0f, Math.Min(0.25f, dt));
+            if (Gliding.Count == 0 || safeDt <= 0f)
+                return;
+
+            for (int i = Gliding.Count - 1; i >= 0; i--)
+            {
+                MobileParty party = Gliding[i];
+                Track track;
+
+                if (party == null || !party.IsActive ||
+                    !Tracks.TryGetValue(party, out track))
+                {
+                    if (party != null)
+                        Tracks.Remove(party);
+
+                    Gliding.RemoveAt(i);
+                    continue;
+                }
+
+                CampaignVec2 current = party.Position;
+                Vec2 position = current.ToVec2();
+                Vec2 delta = track.Target - position;
+                float distance = delta.Length;
+                float step = track.Velocity.Length * safeDt;
+
+                if (step <= 0f || distance <= step ||
+                    party.CurrentSettlement != null || party.MapEvent != null)
+                {
+                    party.Position = new CampaignVec2(track.Target, track.OnLand);
+                    track.Gliding = false;
+                    Gliding.RemoveAt(i);
+                }
+                else
+                {
+                    party.Position = new CampaignVec2(
+                        position + delta.Normalized() * step,
+                        track.OnLand
+                    );
+                }
+            }
+        }
+
+        public static void Clear()
+        {
+            Tracks.Clear();
+            Gliding.Clear();
+        }
+    }
+
+    internal static class MpcClientWorldPartyMirror
+    {
+        public static void Apply(PlayerSyncState state)
+        {
+            if (Campaign.Current == null || state == null ||
+                string.IsNullOrWhiteSpace(state.Id))
+                return;
+
+            MobileParty party = null;
+
+            if (state.Id.StartsWith("party:", StringComparison.Ordinal))
+            {
+                party = FindParty(state.Id.Substring("party:".Length));
+            }
+            else if (string.Equals(
+                state.Id,
+                MpcSession.Id,
+                StringComparison.Ordinal))
+            {
+                Hero localHero = Hero.Find(MpcSession.HostHeroId);
+                party = localHero != null ? localHero.PartyBelongedTo : null;
+            }
+
+            if (party == null)
+                return;
+
+            MpcClientMapMotion.Place(
+                party,
+                state.X,
+                state.Y,
+                true
+            );
+        }
+
+        private static MobileParty FindParty(string partyId)
+        {
+            if (string.IsNullOrWhiteSpace(partyId))
+                return null;
+
+            foreach (MobileParty candidate in MobileParty.All)
+            {
+                if (candidate != null &&
+                    string.Equals(candidate.StringId, partyId, StringComparison.Ordinal))
+                    return candidate;
+            }
+
+            return null;
+        }
+    }
+}
