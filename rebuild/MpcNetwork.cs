@@ -10531,14 +10531,22 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void SendLocalState(MultiplayerNetworkClient client)
         {
-            if (client == null || Campaign.Current == null)
+            if (client == null || Campaign.Current == null ||
+                !client.IsConnected || !client.IsWorldLoaded ||
+                !MultiplayerSessionState.IsClient)
                 return;
 
-            MobileParty party = MpcClientParty.ActiveParty;
-            if (party == null || party == MobileParty.MainParty)
-                party = MobileParty.MainParty;
-
-            if (party == null)
+            // The guest's MainParty is the real host-created guest party after binding.
+            // Never send snapshots from a legacy client-only duplicate party.
+            MobileParty party = MpcClientParty.Ensure();
+            if (party == null ||
+                party != MobileParty.MainParty ||
+                Hero.MainHero == null ||
+                party.LeaderHero != Hero.MainHero ||
+                !string.Equals(
+                    party.StringId,
+                    MpcSession.HostPartyId,
+                    StringComparison.Ordinal))
                 return;
 
             PlayerSyncState state = CaptureParty(
@@ -11165,6 +11173,59 @@ internal static class MpcNetworkReconnectController
         private static readonly object Sync = new object();
         private static int Generation;
         private static CancellationTokenSource ActiveCts;
+        private static bool ClientCampaignExitRequested;
+
+        public static void RequestClientCampaignExit()
+        {
+            lock (Sync)
+            {
+                ClientCampaignExitRequested = true;
+            }
+        }
+
+        // Called from MBSubModuleBase.OnApplicationTick (the game thread), never
+        // from the TCP receive thread. A lost host session must leave the
+        // transferred campaign instead of leaving the guest stranded in it.
+        public static void ProcessPendingClientExit()
+        {
+            lock (Sync)
+            {
+                if (!ClientCampaignExitRequested)
+                    return;
+
+                ClientCampaignExitRequested = false;
+            }
+
+            try
+            {
+                MultiplayerCampaignRebuildLayer
+                    .MpcClientCampaignTransfer
+                    .Cancel();
+
+                if (Campaign.Current != null)
+                {
+                    HostConsole.WriteLine(
+                        "[!] Host connection lost. Returning to the main menu."
+                    );
+                    MBGameManager.EndGame();
+                }
+                else
+                {
+                    MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+                }
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] Could not leave the disconnected host campaign: " + ex.Message
+                );
+
+                lock (Sync)
+                {
+                    ClientCampaignExitRequested = true;
+                }
+            }
+        }
 
         public static void Start(MultiplayerNetworkClient client, string ip)
         {
@@ -11206,6 +11267,9 @@ internal static class MpcNetworkReconnectController
             if (client == null)
                 return;
 
+            if (client.IsWorldLoaded || MultiplayerSessionState.IsClient)
+                RequestClientCampaignExit();
+
             lock (Sync)
             {
                 ++Generation;
@@ -11241,6 +11305,13 @@ internal static class MpcNetworkReconnectController
             try { MpcClientPartyRosterMirror.Clear(); } catch { }
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
             try { MpcClientMapMotion.Clear(); } catch { }
+            try { MpcClientParty.Clear(); } catch { }
+            try
+            {
+                MultiplayerCampaignRebuildLayer.MpcSession
+                    .SetRemoteEntities("", "", "");
+            }
+            catch { }
 
             try
             {
@@ -11332,6 +11403,13 @@ internal static class MpcNetworkReconnectController
                 {
                     if (IsCurrent(generation, cts))
                     {
+                        bool wasClientSession =
+                            GetField<bool>(client, "_worldLoaded") ||
+                            MultiplayerSessionState.IsClient;
+
+                        if (wasClientSession)
+                            RequestClientCampaignExit();
+
                         SetPropertyBackingField(client, "IsConnected", false);
                         SetField(client, "_connectionRunning", false);
 
