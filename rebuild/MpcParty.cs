@@ -502,6 +502,9 @@ namespace MultiplayerCampaignRebuildLayer
                         return null;
                     }
 
+                    // Reassert map visibility after the transferred save is rebound locally.
+                    resolvedParty.IsVisible = true;
+
                     Hero = resolvedHero;
                     Clan = resolvedClan;
                     Party = resolvedParty;
@@ -701,7 +704,9 @@ namespace MultiplayerCampaignRebuildLayer
                 MobileParty savedParty = FindParty(saved.PartyId);
 
                 if (savedHero != null && savedClan != null && savedParty != null &&
+                    savedHero.IsAlive && savedParty.IsActive &&
                     savedHero.Clan == savedClan && savedClan.Leader == savedHero &&
+                    savedHero.PartyBelongedTo == savedParty &&
                     savedParty.LeaderHero == savedHero)
                 {
                     saved.DisplayName = NetworkUtilities.SafeName(displayName);
@@ -775,12 +780,21 @@ namespace MultiplayerCampaignRebuildLayer
                 TextObject heroName = new TextObject(cleanName);
                 hero.SetName(heroName, heroName);
                 hero.SetNewOccupation((Occupation)3);
+                // NativeCoop activates the player hero before spawning its campaign party.
+                hero.ChangeState((CharacterStates)1);
                 clan.SetLeader(hero);
                 hero.SetHasMet();
 
                 party = MobilePartyHelper.SpawnLordParty(hero, home);
                 if (party == null)
                     throw new InvalidOperationException("SpawnLordParty returned null.");
+
+                if (!hero.IsAlive || hero.Clan != clan || clan.Leader != hero ||
+                    hero.PartyBelongedTo != party || party.LeaderHero != hero ||
+                    !party.IsActive)
+                    throw new InvalidOperationException(
+                        "The guest Hero/Clan/MobileParty relationship failed post-spawn validation."
+                    );
 
                 ApplyHumanControl(party);
                 try
@@ -819,11 +833,22 @@ namespace MultiplayerCampaignRebuildLayer
 
         public static void ApplyHumanControl(MobileParty party)
         {
-            if (party == null || !party.IsActive || party.Ai == null)
+            if (party == null || !party.IsActive)
+                return;
+
+            // Real campaign parties are rendered by Bannerlord's normal map-party system.
+            party.IsVisible = true;
+
+            if (party.Ai == null)
                 return;
 
             party.Ai.SetDoNotMakeNewDecisions(true);
             party.Ai.SetInitiative(0f, 0f, 8760f);
+
+            // Match NativeCoop's join behavior: keep the newly joined party stationary
+            // until the owning player issues an authoritative movement order.
+            if (party.MapEvent == null && party.CurrentSettlement == null)
+                party.SetMoveModeHold();
         }
 
         private static MobileParty FindParty(string partyId)
@@ -1090,8 +1115,13 @@ namespace MultiplayerCampaignRebuildLayer
                 party = localHero != null ? localHero.PartyBelongedTo : null;
             }
 
-            if (party == null)
+            if (party == null || !party.IsActive)
                 return;
+
+            // Force visibility only for the two human-controlled parties.
+            if (string.Equals(party.StringId, MpcSession.HostPartyId, StringComparison.Ordinal) ||
+                string.Equals(party.StringId, MpcSession.RemoteHostPartyId, StringComparison.Ordinal))
+                party.IsVisible = true;
 
             MpcClientMapMotion.Place(
                 party,

@@ -917,7 +917,13 @@ public static partial class RemotePlayerManager
 
                 state.Active = true;
 
-                state.Spawned = true;
+                state.Spawned =
+                    state.Hero != null &&
+                    state.Party != null &&
+                    state.Hero.IsAlive &&
+                    state.Party.IsActive &&
+                    state.Hero.PartyBelongedTo == state.Party &&
+                    state.Party.LeaderHero == state.Hero;
 
                 state.LastPacketUtc =
                     DateTime.UtcNow;
@@ -1193,43 +1199,84 @@ public static partial class RemotePlayerManager
         }
 
         /*
-         * CRITICAL FIX:
-         *
-         * Do NOT create:
-         *
-         * HeroCreator.CreateBasicHero(...)
-         *
-         * or:
-         *
-         * MobilePartyHelper.SpawnLordParty(...)
-         *
-         * for a network-only remote player.
-         *
-         * Those objects become part of the local Campaign
-         * lifecycle and can cause MapInfoVM.UpdatePlayerInfo()
-         * to dereference an incompletely initialized object.
+         * Never construct a second, partial Hero/MobileParty here.
+         * The authoritative entity is created by MpcHostPlayerEntityFactory
+         * before the host save is transferred. This legacy session layer only
+         * binds to that already-loaded Campaign entity.
          */
 
-        state.Hero =
-            null;
+        Hero hero = null;
+        MobileParty party = null;
 
-        state.Party =
-            null;
+        if (MultiplayerSessionState.IsClient)
+        {
+            // The guest resolves the host's real party from the host save.
+            string hostPartyId =
+                MultiplayerCampaignRebuildLayer.MpcSession.RemoteHostPartyId;
 
-        state.Spawned =
-            true;
+            if (!string.IsNullOrWhiteSpace(hostPartyId))
+            {
+                foreach (MobileParty candidate in MobileParty.All)
+                {
+                    if (candidate != null &&
+                        string.Equals(candidate.StringId, hostPartyId, StringComparison.Ordinal))
+                    {
+                        party = candidate;
+                        break;
+                    }
+                }
+            }
 
-        state.Active =
-            true;
+            hero = party != null ? party.LeaderHero : null;
+        }
+        else
+        {
+            MultiplayerCampaignRebuildLayer.RemoteCampaignPlayerRecord record;
+            if (MultiplayerCampaignRebuildLayer.RemoteCampaignPlayerRegistry.TryGet(
+                    state.PlayerId,
+                    out record) &&
+                record != null)
+            {
+                hero = Hero.Find(record.HeroId);
 
-        state.LastPacketUtc =
-            DateTime.UtcNow;
+                foreach (MobileParty candidate in MobileParty.All)
+                {
+                    if (candidate != null &&
+                        string.Equals(candidate.StringId, record.PartyId, StringComparison.Ordinal))
+                    {
+                        party = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (hero == null || party == null ||
+            !hero.IsAlive || !party.IsActive ||
+            hero.PartyBelongedTo != party ||
+            party.LeaderHero != hero)
+        {
+            state.Hero = null;
+            state.Party = null;
+            state.Spawned = false;
+            state.Active = true;
+            return false;
+        }
+
+        state.Hero = hero;
+        state.Party = party;
+        state.Spawned = true;
+        state.Active = true;
+        state.LastPacketUtc = DateTime.UtcNow;
+
+        // Bind to the actual Campaign object; do not generate another map entity.
+        party.IsVisible = true;
 
         HostConsole.WriteLine(
-            "[+] Player joined: " +
-            NormalizeName(
-                state.Name
-            )
+            "[+] Bound remote player '" +
+            NormalizeName(state.Name) +
+            "' to real Campaign party " +
+            party.StringId
         );
 
         return true;

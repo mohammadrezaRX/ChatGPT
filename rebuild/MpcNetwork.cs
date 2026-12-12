@@ -3133,6 +3133,24 @@ internal static class SessionHandshake
         string clanId,
         string partyId)
     {
+        return BuildWelcome(
+            assignedId,
+            message,
+            heroId,
+            clanId,
+            partyId,
+            ""
+        );
+    }
+
+    public static byte[] BuildWelcome(
+        string assignedId,
+        string message,
+        string heroId,
+        string clanId,
+        string partyId,
+        string remoteHostPartyId)
+    {
         return
             NetworkProtocol.CreatePayload(
                 writer =>
@@ -3148,6 +3166,7 @@ internal static class SessionHandshake
                     writer.Write(heroId ?? "");
                     writer.Write(clanId ?? "");
                     writer.Write(partyId ?? "");
+                    writer.Write(remoteHostPartyId ?? "");
                 }
             );
     }
@@ -3197,12 +3216,36 @@ internal static class SessionHandshake
         out string clanId,
         out string partyId)
     {
+        string remoteHostPartyId;
+        return ReadWelcome(
+            payload,
+            out assignedId,
+            out message,
+            out sessionId,
+            out heroId,
+            out clanId,
+            out partyId,
+            out remoteHostPartyId
+        );
+    }
+
+    public static bool ReadWelcome(
+        byte[] payload,
+        out string assignedId,
+        out string message,
+        out string sessionId,
+        out string heroId,
+        out string clanId,
+        out string partyId,
+        out string remoteHostPartyId)
+    {
         assignedId = null;
         message = "";
         sessionId = null;
         heroId = "";
         clanId = "";
         partyId = "";
+        remoteHostPartyId = "";
 
         if (payload == null || payload.Length == 0 || payload.Length > 4096)
             return false;
@@ -3226,6 +3269,9 @@ internal static class SessionHandshake
 
                 if (stream.Position < stream.Length)
                     partyId = reader.ReadString();
+
+                if (stream.Position < stream.Length)
+                    remoteHostPartyId = reader.ReadString();
 
                 return
                     !string.IsNullOrWhiteSpace(assignedId) &&
@@ -9464,6 +9510,7 @@ namespace MultiplayerCampaign
             string heroId;
             string clanId;
             string partyId;
+            string remoteHostPartyId;
 
             if (!SessionHandshake.ReadWelcome(
                     payload,
@@ -9472,7 +9519,8 @@ namespace MultiplayerCampaign
                     out sessionId,
                     out heroId,
                     out clanId,
-                    out partyId))
+                    out partyId,
+                    out remoteHostPartyId))
             {
                 _vm?.SetStatus(
                     "INVALID SESSION WELCOME"
@@ -9503,10 +9551,17 @@ namespace MultiplayerCampaign
             HandshakeState
                 .SetWelcome(assignedId);
 
+            if (string.IsNullOrWhiteSpace(remoteHostPartyId))
+            {
+                _vm?.SetStatus("HOST DID NOT PROVIDE ITS CAMPAIGN PARTY ID");
+                return;
+            }
+
             MultiplayerCampaignRebuildLayer.MpcSession.SetRemoteEntities(
                 heroId,
                 clanId,
-                partyId
+                partyId,
+                remoteHostPartyId
             );
 
             _worldLoaded = false;
@@ -9799,6 +9854,12 @@ namespace MultiplayerCampaignRebuildLayer
         private static string RemoteHeroId = "";
         private static string RemoteClanId = "";
         private static string RemotePartyId = "";
+        private static string RemoteHostParty = "";
+
+        public static string RemoteHostPartyId
+        {
+            get { lock (Sync) { return RemoteHostParty; } }
+        }
 
         public static string HostHeroId
         {
@@ -9820,11 +9881,31 @@ namespace MultiplayerCampaignRebuildLayer
             string clanId,
             string partyId)
         {
+            string remoteHostPartyId;
+            lock (Sync)
+            {
+                // Preserve the host party received in Welcome during post-load binding.
+                // Empty entity IDs mean the network session is being cleared.
+                remoteHostPartyId = string.IsNullOrWhiteSpace(heroId)
+                    ? ""
+                    : RemoteHostParty;
+            }
+
+            SetRemoteEntities(heroId, clanId, partyId, remoteHostPartyId);
+        }
+
+        public static void SetRemoteEntities(
+            string heroId,
+            string clanId,
+            string partyId,
+            string remoteHostPartyId)
+        {
             lock (Sync)
             {
                 RemoteHeroId = heroId ?? "";
                 RemoteClanId = clanId ?? "";
                 RemotePartyId = partyId ?? "";
+                RemoteHostParty = remoteHostPartyId ?? "";
             }
         }
 
@@ -10324,7 +10405,8 @@ namespace MultiplayerCampaignRebuildLayer
                             "Connected. Preparing the host campaign...",
                             record.HeroId,
                             record.ClanId,
-                            record.PartyId
+                            record.PartyId,
+                            MobileParty.MainParty.StringId
                         )
                     )
                 );
