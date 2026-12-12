@@ -444,7 +444,9 @@ namespace MultiplayerCampaign
         {
             try
             {
-                if (MultiplayerSessionState.IsClient && __result == TaleWorlds.CampaignSystem.Party.MobileParty.MainParty) __result = null;
+                if (MultiplayerSessionState.IsClient &&
+                    !MpcFinalOwnershipGuardV2.IsSafeClientParty(__result))
+                    __result = null;
             } catch { __result = null; }
         }
     }
