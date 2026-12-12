@@ -10078,12 +10078,71 @@ namespace MultiplayerCampaignRebuildLayer
                         LeaveSettlementAction.ApplyForParty(party);
                     }
 
-                    party.SetMoveGoToPoint(
-                        new CampaignVec2(
-                            new Vec2(move.X, move.Y),
-                            move.OnLand
-                        ),
-                        (NavigationType)1
+                    MethodInfo moveMethod = null;
+                    foreach (MethodInfo candidate in
+                        typeof(MobileParty).GetMethods(
+                            BindingFlags.Instance |
+                            BindingFlags.Public |
+                            BindingFlags.NonPublic))
+                    {
+                        if (!string.Equals(
+                                candidate.Name,
+                                "SetMoveGoToPoint",
+                                StringComparison.Ordinal))
+                            continue;
+
+                        ParameterInfo[] parameters = candidate.GetParameters();
+                        if (parameters.Length > 0 &&
+                            parameters[0].ParameterType == typeof(CampaignVec2))
+                        {
+                            moveMethod = candidate;
+                            break;
+                        }
+                    }
+
+                    if (moveMethod == null)
+                        throw new MissingMethodException(
+                            "MobileParty.SetMoveGoToPoint was not found."
+                        );
+
+                    ParameterInfo[] moveParameters = moveMethod.GetParameters();
+                    object[] moveArguments = new object[moveParameters.Length];
+                    moveArguments[0] = new CampaignVec2(
+                        new Vec2(move.X, move.Y),
+                        move.OnLand
+                    );
+
+                    for (int parameterIndex = 1;
+                        parameterIndex < moveParameters.Length;
+                        parameterIndex++)
+                    {
+                        Type parameterType =
+                            moveParameters[parameterIndex].ParameterType;
+
+                        if (parameterType.IsEnum)
+                        {
+                            moveArguments[parameterIndex] =
+                                Enum.ToObject(parameterType, 1);
+                        }
+                        else if (moveParameters[parameterIndex].IsOptional)
+                        {
+                            moveArguments[parameterIndex] =
+                                moveParameters[parameterIndex].DefaultValue;
+                        }
+                        else if (parameterType.IsValueType)
+                        {
+                            moveArguments[parameterIndex] =
+                                Activator.CreateInstance(parameterType);
+                        }
+                        else
+                        {
+                            moveArguments[parameterIndex] = null;
+                        }
+                    }
+
+                    moveMethod.Invoke(
+                        party,
+                        moveArguments
                     );
                 }
                 catch (Exception ex)
