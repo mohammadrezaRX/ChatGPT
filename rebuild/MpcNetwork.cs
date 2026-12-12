@@ -9433,6 +9433,7 @@ namespace MultiplayerCampaignRebuildLayer
             new ConcurrentQueue<PendingMove>();
         private static readonly ConcurrentQueue<PendingGuestRoster> PendingGuestRosters =
             new ConcurrentQueue<PendingGuestRoster>();
+        private static DateTime LastTickErrorUtc = DateTime.MinValue;
 
         public static void EnqueueJoin(
             HostClientConnection connection,
@@ -9889,8 +9890,16 @@ namespace MultiplayerCampaignRebuildLayer
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                DateTime now = DateTime.UtcNow;
+                if ((now - LastTickErrorUtc).TotalSeconds >= 5.0)
+                {
+                    LastTickErrorUtc = now;
+                    HostConsole.WriteLine(
+                        "[!] Multiplayer sync runtime tick failed: " + ex
+                    );
+                }
             }
         }
 
@@ -10699,6 +10708,11 @@ internal static class MpcNetworkReconnectController
                 CancelAndClose(client);
                 generation = ++Generation;
 
+                // A deliberate reconnect supersedes any queued exit from
+                // the previous connection; otherwise the next game tick
+                // could close the newly joined campaign.
+                ClientCampaignExitRequested = false;
+
                 ResetNetworkState();
 
                 cts = new CancellationTokenSource();
@@ -10753,7 +10767,6 @@ internal static class MpcNetworkReconnectController
             try { NetworkIdentityService.Reset(); } catch { }
             try { MultiplayerSessionState.Reset(); } catch { }
             try { MultiplayerSessionId.Reset(); } catch { }
-            try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MpcClientPartyRosterMirror.Clear(); } catch { }
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
