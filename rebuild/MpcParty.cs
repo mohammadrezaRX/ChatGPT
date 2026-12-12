@@ -455,70 +455,65 @@ namespace MultiplayerCampaignRebuildLayer
 
         public static MobileParty Ensure()
         {
-            if (Campaign.Current == null)
+            if (Campaign.Current == null || !MultiplayerSessionState.IsClient)
                 return null;
 
-            MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
+            string characterId = MpcSession.Id;
+            string heroId = MpcSession.HostHeroId;
+            string clanId = MpcSession.HostClanId;
+            string partyId = MpcSession.HostPartyId;
+
+            if (string.IsNullOrWhiteSpace(characterId) ||
+                string.IsNullOrWhiteSpace(heroId) ||
+                string.IsNullOrWhiteSpace(clanId) ||
+                string.IsNullOrWhiteSpace(partyId))
+                return null;
 
             lock (Sync)
             {
-                if (Party != null && Party != MobileParty.MainParty)
-                    return Party;
-
-                CharacterId = MpcSession.Id;
-                if (string.IsNullOrWhiteSpace(CharacterId))
-                    return null;
-
                 try
                 {
-                    string heroId = "mpc.client.hero." + CharacterId;
-                    Hero = TaleWorlds.CampaignSystem.Hero.Find(heroId);
+                    TaleWorlds.CampaignSystem.Hero resolvedHero =
+                        TaleWorlds.CampaignSystem.Hero.Find(heroId);
+                    TaleWorlds.CampaignSystem.Clan resolvedClan =
+                        TaleWorlds.CampaignSystem.Clan.FindFirst(
+                            c => c != null &&
+                                 string.Equals(c.StringId, clanId, StringComparison.Ordinal));
+                    MobileParty resolvedParty =
+                        resolvedHero != null ? resolvedHero.PartyBelongedTo : null;
 
-                    if (Hero == null)
+                    // The host save already contains this guest's authoritative entities.
+                    // Never create a second client-only Hero/Clan/MobileParty.
+                    if (resolvedHero == null ||
+                        resolvedClan == null ||
+                        resolvedParty == null ||
+                        !resolvedParty.IsActive ||
+                        !string.Equals(resolvedParty.StringId, partyId, StringComparison.Ordinal) ||
+                        resolvedHero.Clan != resolvedClan ||
+                        resolvedClan.Leader != resolvedHero ||
+                        resolvedParty.LeaderHero != resolvedHero ||
+                        resolvedHero != TaleWorlds.CampaignSystem.Hero.MainHero ||
+                        resolvedParty != MobileParty.MainParty)
                     {
-                        CharacterObject template = CharacterObject.PlayerCharacter;
-                        if (template == null)
-                            return null;
-
-                        CharacterObject clone = CharacterObject.CreateFrom(template);
-                        Hero created;
-                        if (!HeroCreator.CreateBasicHero(heroId, clone, out created, true))
-                            created = TaleWorlds.CampaignSystem.Hero.Find(heroId);
-
-                        Hero = created;
-                    }
-
-                    if (Hero == null)
-                        return null;
-
-                    string clanId = "mpc.client.clan." + CharacterId;
-                    Clan = TaleWorlds.CampaignSystem.Clan.FindFirst(
-                        c => c != null && c.StringId == clanId);
-                    if (Clan == null)
-                        Clan = TaleWorlds.CampaignSystem.Clan.CreateClan(clanId);
-
-                    if (Clan != null)
-                    {
-                        try { Clan.SetLeader(Hero); } catch { }
-                    }
-
-                    Party = Helpers.MobilePartyHelper.CreateNewClanMobileParty(Hero, Clan);
-                    if (Party == MobileParty.MainParty)
-                    {
+                        Hero = null;
+                        Clan = null;
                         Party = null;
+                        CharacterId = "";
                         return null;
                     }
 
-                    if (Party != null)
-                    {
-                        try { Party.Party.SetCustomName(new TextObject(MpcSession.Name)); } catch { }
-                    }
-
+                    Hero = resolvedHero;
+                    Clan = resolvedClan;
+                    Party = resolvedParty;
+                    CharacterId = characterId;
                     return Party;
                 }
                 catch
                 {
+                    Hero = null;
+                    Clan = null;
                     Party = null;
+                    CharacterId = "";
                     return null;
                 }
             }
