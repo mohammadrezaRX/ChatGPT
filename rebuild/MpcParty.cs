@@ -926,6 +926,9 @@ namespace MultiplayerCampaignRebuildLayer
         private static readonly List<MobileParty> Gliding =
             new List<MobileParty>();
 
+        private static readonly MethodInfo BearingSetter =
+            AccessTools.PropertySetter(typeof(MobileParty), "Bearing");
+
         private static float _snapshotInterval = 0.25f;
 
         public static void Place(
@@ -934,10 +937,49 @@ namespace MultiplayerCampaignRebuildLayer
             float y,
             bool onLand)
         {
+            Place(party, x, y, onLand, 0f, 0f, false);
+        }
+
+        public static void Place(
+            MobileParty party,
+            float x,
+            float y,
+            bool onLand,
+            float bearingX,
+            float bearingY)
+        {
+            Place(party, x, y, onLand, bearingX, bearingY, true);
+        }
+
+        private static void Place(
+            MobileParty party,
+            float x,
+            float y,
+            bool onLand,
+            float bearingX,
+            float bearingY,
+            bool updateBearing)
+        {
             if (party == null || !party.IsActive ||
                 float.IsNaN(x) || float.IsInfinity(x) ||
                 float.IsNaN(y) || float.IsInfinity(y))
                 return;
+
+            if (updateBearing &&
+                BearingSetter != null &&
+                !float.IsNaN(bearingX) && !float.IsInfinity(bearingX) &&
+                !float.IsNaN(bearingY) && !float.IsInfinity(bearingY))
+            {
+                try
+                {
+                    Vec2 bearing = new Vec2(bearingX, bearingY);
+                    if (bearing.LengthSquared > 0.0001f)
+                        BearingSetter.Invoke(party, new object[] { bearing });
+                }
+                catch
+                {
+                }
+            }
 
             Vec2 target = new Vec2(x, y);
             CampaignVec2 current = party.Position;
@@ -1060,7 +1102,9 @@ namespace MultiplayerCampaignRebuildLayer
                 party,
                 state.X,
                 state.Y,
-                true
+                true,
+                state.BearingX,
+                state.BearingY
             );
         }
 
