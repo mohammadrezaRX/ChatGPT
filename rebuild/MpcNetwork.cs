@@ -7551,6 +7551,16 @@ public sealed class MultiplayerCampaignHost
                 !string.IsNullOrWhiteSpace(
                     id))
             {
+                /*
+                 * Remove the guest from the host's local campaign
+                 * immediately. Waiting for the snapshot timeout
+                 * leaves a stale remote-player marker after a clean
+                 * disconnect.
+                 */
+                RemotePlayerManager.RemoveSessionInternal(
+                    id
+                );
+
                 BroadcastPlayerLeave(
                     id
                 );
