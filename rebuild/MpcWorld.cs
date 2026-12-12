@@ -2327,29 +2327,6 @@ namespace MultiplayerCampaignRebuildLayer
             );
         }
 
-        private static void CleanupTemporarySave(string saveName, string savePath)
-        {
-            if (string.IsNullOrWhiteSpace(saveName))
-                return;
-
-            try
-            {
-                MBSaveLoad.DeleteSaveGame(saveName);
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                if (File.Exists(savePath))
-                    File.Delete(savePath);
-            }
-            catch
-            {
-            }
-        }
-
         public static void Begin(
             HostClientConnection client,
             Action<string> onError)
@@ -2497,7 +2474,8 @@ namespace MultiplayerCampaignRebuildLayer
                     _saveName = null;
                 }
 
-                CleanupTemporarySave(saveName, savePath);
+                // Keep the save file: Bannerlord may have made this slot the active
+                // campaign save target when SaveAsCurrentGame completed.
                 _ = SendToGuestAsync(client, bytes);
             }
             catch (IOException)
@@ -2535,7 +2513,6 @@ namespace MultiplayerCampaignRebuildLayer
         private static void FinishWithError(string message)
         {
             Action<string> callback;
-            string saveName;
             lock (Sync)
             {
                 if (!_active)
@@ -2546,12 +2523,8 @@ namespace MultiplayerCampaignRebuildLayer
                 _client = null;
                 callback = _onError;
                 _onError = null;
-                saveName = _saveName;
                 _saveName = null;
             }
-
-            if (!string.IsNullOrWhiteSpace(saveName))
-                CleanupTemporarySave(saveName, BuildSavePath(saveName));
 
             HostConsole.WriteLine("[!] " + message);
             callback?.Invoke(message);
@@ -2568,7 +2541,7 @@ namespace MultiplayerCampaignRebuildLayer
             BindingPlayer
         }
 
-        private const string ClientSaveName = "mcc_lan_guest";
+        private const string ClientSaveNamePrefix = "mcc_g_";
         private static readonly object Sync = new object();
         private static string _clientSaveName;
         private static LoadPhase _phase;
@@ -2635,7 +2608,7 @@ namespace MultiplayerCampaignRebuildLayer
                 return false;
             }
 
-            string clientSaveName = ClientSaveName;
+            string clientSaveName = ClientSaveNamePrefix + Guid.NewGuid().ToString("N");
 
             lock (Sync)
             {
@@ -2650,21 +2623,6 @@ namespace MultiplayerCampaignRebuildLayer
                         throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                     Directory.CreateDirectory(directory);
-
-                    try
-                    {
-                        MBSaveLoad.DeleteSaveGame(clientSaveName);
-                    }
-                    catch
-                    {
-                    }
-
-                    if (File.Exists(clientSavePath))
-                        File.Delete(clientSavePath);
-
-                    if (File.Exists(clientSavePath))
-                        throw new IOException("The previous guest transfer save could not be replaced.");
-
                     File.WriteAllBytes(clientSavePath, saveBytes);
 
                     if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
@@ -2818,14 +2776,12 @@ namespace MultiplayerCampaignRebuildLayer
             string heroId;
             string clanId;
             string partyId;
-            string clientSaveName;
 
             lock (Sync)
             {
                 heroId = _heroId;
                 clanId = _clanId;
                 partyId = _partyId;
-                clientSaveName = _clientSaveName;
             }
 
             Hero hero = Hero.Find(heroId);
@@ -2902,6 +2858,7 @@ namespace MultiplayerCampaignRebuildLayer
                     _heroId = "";
                     _clanId = "";
                     _partyId = "";
+                    _clientSaveName = null;
                 }
 
                 HostConsole.WriteLine(
@@ -2923,18 +2880,17 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void Fail(string message)
         {
-            string clientSaveName;
             lock (Sync)
             {
                 _phase = LoadPhase.Idle;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
-                clientSaveName = _clientSaveName;
                 _clientSaveName = null;
             }
 
-            CleanupTemporarySave(clientSaveName);
+            // Do not remove the slot here: the game may already be loading
+            // from it and could retain it as the active save target.
             HostConsole.WriteLine("[!] " + message);
             CampaignMessageFeed.Show(message);
 
