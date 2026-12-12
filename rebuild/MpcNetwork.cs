@@ -7561,6 +7561,10 @@ public sealed class MultiplayerCampaignHost
                     id
                 );
 
+                HostConnectionEvents.Disconnected(
+                    client
+                );
+
                 BroadcastPlayerLeave(
                     id
                 );
