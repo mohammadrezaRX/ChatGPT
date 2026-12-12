@@ -1938,7 +1938,41 @@ namespace MultiplayerCampaignRebuildLayer
 
                     try
                     {
-                        army = new Army(kingdom, leader, (ArmyTypes)0);
+                        ConstructorInfo armyConstructor = null;
+                        foreach (ConstructorInfo candidate in
+                            typeof(Army).GetConstructors(
+                                BindingFlags.Instance |
+                                BindingFlags.Public |
+                                BindingFlags.NonPublic))
+                        {
+                            ParameterInfo[] parameters = candidate.GetParameters();
+                            if (parameters.Length == 3 &&
+                                parameters[0].ParameterType == typeof(Kingdom) &&
+                                parameters[1].ParameterType == typeof(MobileParty) &&
+                                parameters[2].ParameterType.IsEnum)
+                            {
+                                armyConstructor = candidate;
+                                break;
+                            }
+                        }
+
+                        if (armyConstructor == null)
+                            continue;
+
+                        ParameterInfo[] armyParameters =
+                            armyConstructor.GetParameters();
+
+                        object armyType = Enum.ToObject(
+                            armyParameters[2].ParameterType,
+                            0
+                        );
+
+                        army = armyConstructor.Invoke(
+                            new object[] { kingdom, leader, armyType }
+                        ) as Army;
+
+                        if (army == null)
+                            continue;
                     }
                     catch
                     {
