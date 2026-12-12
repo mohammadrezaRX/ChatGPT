@@ -385,6 +385,14 @@ internal sealed class HostClientConnection
                 }
                 break;
 
+            case NetworkPacketType.PlayerAction:
+                if (Ready)
+                {
+                    MultiplayerCampaignRebuildLayer.MpcNetworkRuntime
+                        .EnqueuePlayerAction(this, payload);
+                }
+                break;
+
             case NetworkPacketType.ResyncRequest:
                 HandleResyncRequest();
                 break;
@@ -8686,7 +8694,9 @@ namespace MultiplayerCampaign
 
         WorldJoinTest = 12,
 
-        WorldJoinAck = 13
+        WorldJoinAck = 13,
+
+        PlayerAction = 14
     }
 
 
@@ -9908,8 +9918,19 @@ namespace MultiplayerCampaignRebuildLayer
             public string DisplayName;
         }
 
+        private sealed class PendingMove
+        {
+            public HostClientConnection Connection;
+            public string ClientId;
+            public float X;
+            public float Y;
+            public bool OnLand;
+        }
+
         private static readonly ConcurrentQueue<PendingJoin> PendingJoins =
             new ConcurrentQueue<PendingJoin>();
+        private static readonly ConcurrentQueue<PendingMove> PendingMoves =
+            new ConcurrentQueue<PendingMove>();
 
         public static void EnqueueJoin(
             HostClientConnection connection,
@@ -9925,6 +9946,151 @@ namespace MultiplayerCampaignRebuildLayer
                 ClientId = clientId,
                 DisplayName = NetworkUtilities.SafeName(displayName)
             });
+        }
+
+        public static void EnqueuePlayerAction(
+            HostClientConnection connection,
+            byte[] payload)
+        {
+            if (connection == null || payload == null ||
+                payload.Length == 0 || payload.Length > 256)
+                return;
+
+            try
+            {
+                using (MemoryStream stream = new MemoryStream(payload))
+                using (System.IO.BinaryReader reader =
+                    new System.IO.BinaryReader(stream, Encoding.UTF8, true))
+                {
+                    if (reader.ReadString() != "MPCMOVE1")
+                        return;
+
+                    byte action = reader.ReadByte();
+                    string clientId = reader.ReadString();
+
+                    if (action != 1 ||
+                        !string.Equals(clientId, connection.PlayerId, StringComparison.Ordinal))
+                        return;
+
+                    float x = reader.ReadSingle();
+                    float y = reader.ReadSingle();
+                    bool onLand = reader.ReadBoolean();
+
+                    if (stream.Position != stream.Length ||
+                        !Valid(x, y))
+                        return;
+
+                    PendingMoves.Enqueue(new PendingMove
+                    {
+                        Connection = connection,
+                        ClientId = clientId,
+                        X = x,
+                        Y = y,
+                        OnLand = onLand
+                    });
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static bool SendMoveToPoint(CampaignVec2 point)
+        {
+            MultiplayerNetworkClient client =
+                MultiplayerNetworkClient.Instance;
+
+            if (client == null || !client.IsConnected ||
+                !client.IsWorldLoaded ||
+                !MultiplayerSessionState.IsClient ||
+                !Valid(point.X, point.Y))
+                return false;
+
+            string clientId = MpcSession.Id;
+            if (string.IsNullOrWhiteSpace(clientId))
+                return false;
+
+            byte[] payload = NetworkProtocol.CreatePayload(
+                writer =>
+                {
+                    writer.Write("MPCMOVE1");
+                    writer.Write((byte)1);
+                    writer.Write(clientId);
+                    writer.Write(point.X);
+                    writer.Write(point.Y);
+                    writer.Write(point.IsOnLand);
+                }
+            );
+
+            client.Send(NetworkPacketType.PlayerAction, payload);
+            return true;
+        }
+
+        private static void ProcessPendingMoves()
+        {
+            int processed = 0;
+            while (processed < 16 && PendingMoves.TryDequeue(out PendingMove move))
+            {
+                processed++;
+
+                if (move == null || move.Connection == null ||
+                    !move.Connection.IsConnected || !move.Connection.Ready ||
+                    !string.Equals(move.Connection.PlayerId, move.ClientId, StringComparison.Ordinal))
+                    continue;
+
+                RemoteCampaignPlayerRecord record;
+                if (!RemoteCampaignPlayerRegistry.TryGet(move.ClientId, out record) ||
+                    record == null)
+                {
+                    move.Connection.SendError("Your campaign character is not registered on the host.");
+                    continue;
+                }
+
+                Hero hero = Hero.Find(record.HeroId);
+                MobileParty party = null;
+
+                if (hero != null && hero.PartyBelongedTo != null &&
+                    string.Equals(hero.PartyBelongedTo.StringId, record.PartyId, StringComparison.Ordinal))
+                    party = hero.PartyBelongedTo;
+
+                if (party == null || !party.IsActive || party.LeaderHero != hero)
+                {
+                    move.Connection.SendError("Your campaign party is unavailable.");
+                    continue;
+                }
+
+                if (party.MapEvent != null)
+                {
+                    move.Connection.SendError("Your party cannot move while it is in a battle.");
+                    continue;
+                }
+
+                if (party.Army != null && party.Army.LeaderParty != party)
+                {
+                    move.Connection.SendError("Your party is following an army and cannot receive an independent move order.");
+                    continue;
+                }
+
+                try
+                {
+                    if (party.CurrentSettlement != null)
+                    {
+                        LeaveSettlementAction.ApplyForParty(party);
+                    }
+
+                    party.SetMoveGoToPoint(
+                        new CampaignVec2(
+                            new Vec2(move.X, move.Y),
+                            move.OnLand
+                        ),
+                        (NavigationType)1
+                    );
+                }
+                catch (Exception ex)
+                {
+                    move.Connection.SendError("The host could not apply the move order: " + ex.Message);
+                }
+            }
         }
 
         private static void ProcessPendingJoins()
@@ -10017,6 +10183,7 @@ namespace MultiplayerCampaignRebuildLayer
                     return;
 
                 ProcessPendingJoins();
+                ProcessPendingMoves();
                 MpcHostCampaignSaveTransfer.Tick(dt);
 
                 CharacterSlotStore.EnsureLoaded();
@@ -10029,6 +10196,7 @@ namespace MultiplayerCampaignRebuildLayer
                 if (connected && worldLoaded)
                 {
                     MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
+                    MpcClientMapMotion.Tick(dt);
                     ClientTimer += ClampDt(dt);
                     if (ClientTimer >= 0.10f)
                     {
@@ -10170,7 +10338,7 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
 
             PlayerSyncState state = CaptureParty(
-                LocalPlayerState.GetNetworkId(),
+                "party:" + MobileParty.MainParty.StringId,
                 LocalPlayerState.GetDisplayName(),
                 MobileParty.MainParty,
                 WorldRevisionState.NextSequence(),
@@ -10211,8 +10379,57 @@ namespace MultiplayerCampaignRebuildLayer
             if (clients == null || clients.Length == 0)
                 return;
 
-            // Position/target state for important campaign parties.
-            // It is data-only: the client does not instantiate arbitrary parties.
+            // Explicitly include the guest's player party even if it is
+            // outside the first 64 entries in Campaign.MobileParties.
+            RemoteCampaignPlayerRecord[] guestRecords =
+                RemoteCampaignPlayerRegistry.Snapshot();
+
+            for (int r = 0; r < guestRecords.Length; r++)
+            {
+                RemoteCampaignPlayerRecord record = guestRecords[r];
+                if (record == null)
+                    continue;
+
+                Hero guestHero = Hero.Find(record.HeroId);
+                MobileParty guestParty =
+                    guestHero != null ? guestHero.PartyBelongedTo : null;
+
+                if (guestParty == null || guestParty.StringId != record.PartyId)
+                    continue;
+
+                PlayerSyncState guestState = CaptureParty(
+                    "party:" + guestParty.StringId,
+                    record.DisplayName,
+                    guestParty,
+                    WorldRevisionState.NextSequence(),
+                    Revision);
+
+                if (guestState == null)
+                    continue;
+
+                byte[] guestPayload = MpcCodec.EncodePlayer(guestState);
+                if (guestPayload == null)
+                    continue;
+
+                for (int c = 0; c < clients.Length; c++)
+                {
+                    HostClientConnection connection = clients[c];
+                    if (connection == null || !connection.IsConnected || !connection.Ready)
+                        continue;
+
+                    try
+                    {
+                        connection.Send(new NetworkMessageData(
+                            NetworkPacketType.WorldPartySnapshot,
+                            guestPayload));
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            // Position/target state for campaign parties.
             MBReadOnlyList<MobileParty> parties = Campaign.Current.MobileParties;
             if (parties == null)
                 return;
@@ -10222,6 +10439,23 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 MobileParty party = parties[p];
                 if (party == null || party == MobileParty.MainParty)
+                    continue;
+
+                bool isGuestParty = false;
+                for (int r = 0; r < guestRecords.Length; r++)
+                {
+                    RemoteCampaignPlayerRecord record = guestRecords[r];
+                    if (record == null)
+                        continue;
+
+                    if (string.Equals(party.StringId, record.PartyId, StringComparison.Ordinal))
+                    {
+                        isGuestParty = true;
+                        break;
+                    }
+                }
+
+                if (isGuestParty)
                     continue;
 
                 string id = "party:" + (party.StringId ?? p.ToString());
@@ -10311,59 +10545,17 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (kind == MpcCodec.Player && state != null)
             {
-                if (state.Id == LocalPlayerState.GetNetworkId() ||
-                    (fromHost &&
-                     !string.IsNullOrWhiteSpace(MpcSession.Id) &&
-                     state.Id == MpcSession.Id))
-                    return true;
-
                 WorldRevisionState.AcceptPlayer(state);
                 WorldRevisionState.AcceptParty(state);
 
-                /*
-                 * WorldPartySnapshot is the authoritative compact
-                 * player/party stream. Feed player snapshots into
-                 * the existing RemotePlayer -> MapMarker pipeline.
-                 * NPC parties are kept in WorldRevisionState only.
-                 */
-                if (!string.IsNullOrWhiteSpace(state.Id) &&
-                    !state.Id.StartsWith("party:", StringComparison.Ordinal))
+                if (fromHost)
                 {
-                    try
-                    {
-                        byte[] remotePayload =
-                            NetworkProtocol.CreatePayload(
-                                writer =>
-                                {
-                                    writer.Write(state.Id);
-                                    writer.Write(
-                                        NetworkUtilities.SafeName(state.Name)
-                                    );
-                                    writer.Write(state.X);
-                                    writer.Write(state.Y);
-                                    writer.Write(
-                                        Math.Max(
-                                            1,
-                                            Math.Min(
-                                                10000,
-                                                state.PartySize
-                                            )
-                                        )
-                                    );
-                                }
-                            );
-
-                        if (remotePayload != null &&
-                            remotePayload.Length <= 1024)
-                        {
-                            RemotePlayerManager.QueueSnapshot(
-                                remotePayload
-                            );
-                        }
-                    }
-                    catch
-                    {
-                    }
+                    /*
+                     * The host save already contains the real parties.
+                     * Resolve them by StringId and only mirror their
+                     * position on the guest. Never create duplicates.
+                     */
+                    MpcClientWorldPartyMirror.Apply(state);
                 }
 
                 return true;
@@ -10944,6 +11136,30 @@ internal static class MpcNetworkReconnectController
              * player snapshot. Suppress the older duplicate format.
              */
             return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(MobileParty), "SetMoveGoToPoint")]
+    internal static class MpcClientMoveToPointPatch
+    {
+        private static bool Prefix(
+            MobileParty __instance,
+            CampaignVec2 point)
+        {
+            try
+            {
+                if (!MultiplayerSessionState.IsClient ||
+                    __instance == null ||
+                    __instance != MobileParty.MainParty)
+                    return true;
+
+                bool sent = MpcNetworkRuntime.SendMoveToPoint(point);
+                return !sent;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
