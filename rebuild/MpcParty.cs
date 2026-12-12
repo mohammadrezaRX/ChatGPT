@@ -534,3 +534,358 @@ namespace MultiplayerCampaignRebuildLayer
 
 }
 
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    internal sealed class RemoteCampaignPlayerRecord
+    {
+        public string ClientId;
+        public string DisplayName;
+        public string HeroId;
+        public string ClanId;
+        public string PartyId;
+    }
+
+    internal static class RemoteCampaignPlayerRegistry
+    {
+        private static readonly object Sync = new object();
+        private static readonly Dictionary<string, RemoteCampaignPlayerRecord> Records =
+            new Dictionary<string, RemoteCampaignPlayerRecord>(StringComparer.Ordinal);
+
+        public static bool TryGet(string clientId, out RemoteCampaignPlayerRecord record)
+        {
+            lock (Sync)
+            {
+                return Records.TryGetValue(clientId ?? "", out record);
+            }
+        }
+
+        public static void Set(RemoteCampaignPlayerRecord record)
+        {
+            if (record == null || string.IsNullOrWhiteSpace(record.ClientId) ||
+                string.IsNullOrWhiteSpace(record.HeroId) ||
+                string.IsNullOrWhiteSpace(record.ClanId) ||
+                string.IsNullOrWhiteSpace(record.PartyId))
+                throw new ArgumentException("Remote player entity record is incomplete.");
+
+            lock (Sync)
+            {
+                Records[record.ClientId] = record;
+            }
+        }
+
+        public static RemoteCampaignPlayerRecord[] Snapshot()
+        {
+            lock (Sync)
+            {
+                RemoteCampaignPlayerRecord[] result =
+                    new RemoteCampaignPlayerRecord[Records.Count];
+                Records.Values.CopyTo(result, 0);
+                return result;
+            }
+        }
+
+        public static string Serialize()
+        {
+            lock (Sync)
+            {
+                using (MemoryStream stream = new MemoryStream())
+                using (BinaryWriter writer = new BinaryWriter(stream, Encoding.UTF8, true))
+                {
+                    writer.Write(1);
+                    writer.Write(Records.Count);
+                    foreach (RemoteCampaignPlayerRecord record in Records.Values)
+                    {
+                        writer.Write(record.ClientId ?? "");
+                        writer.Write(record.DisplayName ?? "Player");
+                        writer.Write(record.HeroId ?? "");
+                        writer.Write(record.ClanId ?? "");
+                        writer.Write(record.PartyId ?? "");
+                    }
+                    writer.Flush();
+                    return Convert.ToBase64String(stream.ToArray());
+                }
+            }
+        }
+
+        public static void Deserialize(string encoded)
+        {
+            Dictionary<string, RemoteCampaignPlayerRecord> parsed =
+                new Dictionary<string, RemoteCampaignPlayerRecord>(StringComparer.Ordinal);
+
+            if (!string.IsNullOrWhiteSpace(encoded))
+            {
+                byte[] bytes = Convert.FromBase64String(encoded);
+                using (MemoryStream stream = new MemoryStream(bytes))
+                using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
+                {
+                    int version = reader.ReadInt32();
+                    if (version != 1)
+                        throw new InvalidDataException("Unsupported remote-player registry version.");
+
+                    int count = reader.ReadInt32();
+                    if (count < 0 || count > 1)
+                        throw new InvalidDataException("The LAN campaign supports one remote player.");
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        RemoteCampaignPlayerRecord record = new RemoteCampaignPlayerRecord
+                        {
+                            ClientId = reader.ReadString(),
+                            DisplayName = reader.ReadString(),
+                            HeroId = reader.ReadString(),
+                            ClanId = reader.ReadString(),
+                            PartyId = reader.ReadString()
+                        };
+
+                        if (string.IsNullOrWhiteSpace(record.ClientId) ||
+                            string.IsNullOrWhiteSpace(record.HeroId) ||
+                            string.IsNullOrWhiteSpace(record.ClanId) ||
+                            string.IsNullOrWhiteSpace(record.PartyId))
+                            throw new InvalidDataException("A saved remote-player record is incomplete.");
+
+                        parsed[record.ClientId] = record;
+                    }
+
+                    if (stream.Position != stream.Length)
+                        throw new InvalidDataException("Unexpected trailing data in remote-player registry.");
+                }
+            }
+
+            lock (Sync)
+            {
+                Records.Clear();
+                foreach (KeyValuePair<string, RemoteCampaignPlayerRecord> pair in parsed)
+                    Records[pair.Key] = pair.Value;
+            }
+        }
+
+        public static void Clear()
+        {
+            lock (Sync)
+            {
+                Records.Clear();
+            }
+        }
+    }
+
+    internal static class MpcHostPlayerEntityFactory
+    {
+        public static bool TryCreateOrRestore(
+            string clientId,
+            string displayName,
+            out RemoteCampaignPlayerRecord record,
+            out string error)
+        {
+            record = null;
+            error = null;
+
+            if (Campaign.Current == null || Hero.MainHero == null ||
+                MobileParty.MainParty == null)
+            {
+                error = "The host campaign is not ready.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(clientId) || clientId.Length > 128)
+            {
+                error = "The client identity is invalid.";
+                return false;
+            }
+
+            RemoteCampaignPlayerRecord saved;
+            if (RemoteCampaignPlayerRegistry.TryGet(clientId, out saved))
+            {
+                Hero savedHero = Hero.Find(saved.HeroId);
+                Clan savedClan = Clan.FindFirst(c => c != null && c.StringId == saved.ClanId);
+                MobileParty savedParty = MobileParty.FindFirst(p => p != null && p.StringId == saved.PartyId);
+
+                if (savedHero != null && savedClan != null && savedParty != null &&
+                    savedHero.Clan == savedClan && savedClan.Leader == savedHero &&
+                    savedParty.LeaderHero == savedHero)
+                {
+                    saved.DisplayName = NetworkUtilities.SafeName(displayName);
+                    RemoteCampaignPlayerRegistry.Set(saved);
+                    record = saved;
+                    ApplyHumanControl(savedParty);
+                    return true;
+                }
+            }
+
+            Clan clan = null;
+            Hero hero = null;
+            MobileParty party = null;
+
+            try
+            {
+                CharacterObject hostTemplate = CharacterObject.PlayerCharacter;
+                if (hostTemplate == null || hostTemplate.Culture == null)
+                {
+                    error = "The host's character template is unavailable.";
+                    return false;
+                }
+
+                CultureObject culture = hostTemplate.Culture;
+                Settlement home = FindHome(culture);
+                if (home == null)
+                {
+                    error = "No suitable town exists for the joining player.";
+                    return false;
+                }
+
+                CharacterObject template = FindLordTemplate(culture, hostTemplate.IsFemale);
+                if (template == null)
+                {
+                    error = "No lord template is available for the host's culture.";
+                    return false;
+                }
+
+                string suffix = StableSuffix(clientId);
+                string clanId = "mcc_lan_clan_" + suffix;
+                int collision = 1;
+                while (Clan.FindFirst(c => c != null && c.StringId == clanId) != null)
+                {
+                    clanId = "mcc_lan_clan_" + suffix + "_" + collision.ToString();
+                    collision++;
+                }
+
+                clan = Clan.CreateClan(clanId);
+                string cleanName = NetworkUtilities.SafeName(displayName);
+                TextObject clanName = new TextObject(cleanName + "'s Clan");
+                clan.ChangeClanName(clanName, clanName);
+                clan.Culture = culture;
+                clan.Banner = Banner.CreateRandomClanBanner(
+                    Math.Abs(clientId.GetHashCode()) + 1
+                );
+                clan.IsNoble = true;
+                clan.SetInitialHomeSettlement(home);
+                clan.CalculateMidSettlement();
+
+                hero = HeroCreator.CreateSpecialHero(
+                    template,
+                    home,
+                    clan,
+                    null,
+                    25
+                );
+
+                if (hero == null)
+                    throw new InvalidOperationException("HeroCreator returned null.");
+
+                TextObject heroName = new TextObject(cleanName);
+                hero.SetName(heroName, heroName);
+                hero.SetNewOccupation((Occupation)3);
+                hero.ChangeState((CharacterStates)1);
+                clan.SetLeader(hero);
+                hero.SetHasMet();
+
+                party = MobilePartyHelper.SpawnLordParty(hero, home);
+                if (party == null)
+                    throw new InvalidOperationException("SpawnLordParty returned null.");
+
+                ApplyHumanControl(party);
+                try
+                {
+                    if (party.Party != null)
+                        party.Party.SetCustomName(new TextObject(cleanName));
+                }
+                catch
+                {
+                }
+
+                record = new RemoteCampaignPlayerRecord
+                {
+                    ClientId = clientId,
+                    DisplayName = cleanName,
+                    HeroId = hero.StringId,
+                    ClanId = clan.StringId,
+                    PartyId = party.StringId
+                };
+
+                RemoteCampaignPlayerRegistry.Set(record);
+                HostConsole.WriteLine(
+                    "[MultiplayerCampaign] Created guest entities: hero=" +
+                    record.HeroId + ", clan=" + record.ClanId +
+                    ", party=" + record.PartyId
+                );
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                HostConsole.WriteLine("[!] Guest entity creation failed: " + ex);
+                return false;
+            }
+        }
+
+        public static void ApplyHumanControl(MobileParty party)
+        {
+            if (party == null || !party.IsActive || party.Ai == null)
+                return;
+
+            party.Ai.SetDoNotMakeNewDecisions(true);
+            party.Ai.SetInitiative(0f, 0f, 8760f);
+        }
+
+        private static Settlement FindHome(CultureObject culture)
+        {
+            Settlement fallback = null;
+            foreach (Settlement settlement in Settlement.All)
+            {
+                if (settlement == null || !settlement.IsTown)
+                    continue;
+
+                if (fallback == null)
+                    fallback = settlement;
+
+                if (settlement.Culture == culture)
+                    return settlement;
+            }
+
+            if (fallback != null)
+                return fallback;
+
+            foreach (Settlement settlement in Settlement.All)
+            {
+                if (settlement != null)
+                    return settlement;
+            }
+
+            return null;
+        }
+
+        private static CharacterObject FindLordTemplate(CultureObject culture, bool female)
+        {
+            if (culture == null || culture.LordTemplates == null)
+                return null;
+
+            CharacterObject fallback = null;
+            foreach (CharacterObject candidate in culture.LordTemplates)
+            {
+                if (candidate == null)
+                    continue;
+
+                if (fallback == null)
+                    fallback = candidate;
+
+                if (candidate.IsFemale == female)
+                    return candidate;
+            }
+
+            return fallback;
+        }
+
+        private static string StableSuffix(string value)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(value ?? ""));
+                StringBuilder builder = new StringBuilder(16);
+                for (int i = 0; i < 6; i++)
+                    builder.Append(hash[i].ToString("x2"));
+                return builder.ToString();
+            }
+        }
+    }
+}
