@@ -143,6 +143,12 @@ namespace MultiplayerCampaign
             _hostRequested = false;
         }
 
+        public static void CancelClientRequest()
+        {
+            _clientRequested = false;
+            _clientAddress = null;
+        }
+
         public static bool LoadClientCampaign()
         {
             if (Campaign.Current != null)
