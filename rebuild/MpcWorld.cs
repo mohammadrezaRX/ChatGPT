@@ -2742,6 +2742,15 @@ namespace MultiplayerCampaignRebuildLayer
                 if (Hero.MainHero != hero || MobileParty.MainParty != party)
                     throw new InvalidOperationException("Bannerlord did not switch to the joining player's campaign character.");
 
+                /*
+                 * The host owns the campaign simulation. Keep the guest
+                 * world paused locally; MpcNetworkRuntime writes exact
+                 * host campaign ticks and mirrors party/world snapshots.
+                 */
+                Campaign.Current.TimeControlMode =
+                    (CampaignTimeControlMode)0;
+                Campaign.Current.SetTimeControlModeLock(true);
+
                 MpcSession.SetRemoteEntities(heroId, clanId, partyId);
                 MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
                 LocalPlayerState.SetDisplayName(
