@@ -2611,6 +2611,21 @@ namespace MultiplayerCampaignRebuildLayer
             }
         }
 
+        public static void Cancel()
+        {
+            lock (Sync)
+            {
+                _phase = LoadPhase.Idle;
+                _heroId = "";
+                _clanId = "";
+                _partyId = "";
+                _lastError = null;
+                _menuStableSeconds = 0f;
+            }
+
+            MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+        }
+
         public static void Tick(float dt)
         {
             LoadPhase phase;
@@ -2619,6 +2634,15 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (phase == LoadPhase.Idle)
                 return;
+
+            MultiplayerNetworkClient networkClient =
+                MultiplayerNetworkClient.Instance;
+
+            if (networkClient == null || !networkClient.IsConnected)
+            {
+                Fail("The host disconnected before the campaign transfer finished.");
+                return;
+            }
 
             if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 120.0)
             {
