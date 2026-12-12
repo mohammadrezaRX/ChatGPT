@@ -592,7 +592,7 @@ namespace MultiplayerCampaignRebuildLayer
             lock (Sync)
             {
                 using (MemoryStream stream = new MemoryStream())
-                using (BinaryWriter writer = new BinaryWriter(stream, Encoding.UTF8, true))
+                using (System.IO.BinaryWriter writer = new System.IO.BinaryWriter(stream, Encoding.UTF8, true))
                 {
                     writer.Write(1);
                     writer.Write(Records.Count);
@@ -700,7 +700,7 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 Hero savedHero = Hero.Find(saved.HeroId);
                 Clan savedClan = Clan.FindFirst(c => c != null && c.StringId == saved.ClanId);
-                MobileParty savedParty = MobileParty.FindFirst(p => p != null && p.StringId == saved.PartyId);
+                MobileParty savedParty = FindParty(saved.PartyId);
 
                 if (savedHero != null && savedClan != null && savedParty != null &&
                     savedHero.Clan == savedClan && savedClan.Leader == savedHero &&
@@ -777,7 +777,6 @@ namespace MultiplayerCampaignRebuildLayer
                 TextObject heroName = new TextObject(cleanName);
                 hero.SetName(heroName, heroName);
                 hero.SetNewOccupation((Occupation)3);
-                hero.ChangeState((CharacterStates)1);
                 clan.SetLeader(hero);
                 hero.SetHasMet();
 
@@ -827,6 +826,21 @@ namespace MultiplayerCampaignRebuildLayer
 
             party.Ai.SetDoNotMakeNewDecisions(true);
             party.Ai.SetInitiative(0f, 0f, 8760f);
+        }
+
+        private static MobileParty FindParty(string partyId)
+        {
+            if (string.IsNullOrWhiteSpace(partyId))
+                return null;
+
+            foreach (MobileParty candidate in MobileParty.All)
+            {
+                if (candidate != null &&
+                    string.Equals(candidate.StringId, partyId, StringComparison.Ordinal))
+                    return candidate;
+            }
+
+            return null;
         }
 
         private static Settlement FindHome(CultureObject culture)
