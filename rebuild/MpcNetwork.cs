@@ -393,6 +393,14 @@ internal sealed class HostClientConnection
                 }
                 break;
 
+            case NetworkPacketType.PartyRoster:
+                if (Ready)
+                {
+                    MultiplayerCampaignRebuildLayer.MpcNetworkRuntime
+                        .EnqueueGuestPartyRoster(this, payload);
+                }
+                break;
+
             case NetworkPacketType.ResyncRequest:
                 HandleResyncRequest();
                 break;
@@ -9952,10 +9960,19 @@ namespace MultiplayerCampaignRebuildLayer
             public bool OnLand;
         }
 
+        private sealed class PendingGuestRoster
+        {
+            public HostClientConnection Connection;
+            public string ClientId;
+            public MpcPartyRosterData Data;
+        }
+
         private static readonly ConcurrentQueue<PendingJoin> PendingJoins =
             new ConcurrentQueue<PendingJoin>();
         private static readonly ConcurrentQueue<PendingMove> PendingMoves =
             new ConcurrentQueue<PendingMove>();
+        private static readonly ConcurrentQueue<PendingGuestRoster> PendingGuestRosters =
+            new ConcurrentQueue<PendingGuestRoster>();
 
         public static void EnqueueJoin(
             HostClientConnection connection,
@@ -9971,6 +9988,86 @@ namespace MultiplayerCampaignRebuildLayer
                 ClientId = clientId,
                 DisplayName = NetworkUtilities.SafeName(displayName)
             });
+        }
+
+        public static void EnqueueGuestPartyRoster(
+            HostClientConnection connection,
+            byte[] payload)
+        {
+            if (connection == null || !connection.IsConnected ||
+                !connection.Ready || payload == null ||
+                payload.Length == 0 || payload.Length > 256 * 1024)
+                return;
+
+            MpcPartyRosterData data;
+            if (!MpcPartyRosterCodec.TryDecode(payload, out data) ||
+                data == null)
+                return;
+
+            RemoteCampaignPlayerRecord record;
+            if (!RemoteCampaignPlayerRegistry.TryGet(connection.PlayerId, out record) ||
+                record == null)
+            {
+                connection.SendError("Your campaign character is not registered.");
+                return;
+            }
+
+            if (!string.Equals(data.PartyId, record.PartyId, StringComparison.Ordinal) ||
+                !string.Equals(data.OwnerId, record.HeroId, StringComparison.Ordinal) ||
+                !string.Equals(data.ClanId, record.ClanId, StringComparison.Ordinal))
+            {
+                connection.SendError("The submitted party roster does not belong to your character.");
+                return;
+            }
+
+            PendingGuestRosters.Enqueue(new PendingGuestRoster
+            {
+                Connection = connection,
+                ClientId = connection.PlayerId,
+                Data = data
+            });
+        }
+
+        private static void ProcessPendingGuestPartyRosters()
+        {
+            int processed = 0;
+            while (processed < 16 &&
+                PendingGuestRosters.TryDequeue(out PendingGuestRoster pending))
+            {
+                processed++;
+
+                if (pending == null || pending.Connection == null ||
+                    !pending.Connection.IsConnected || !pending.Connection.Ready ||
+                    !string.Equals(
+                        pending.Connection.PlayerId,
+                        pending.ClientId,
+                        StringComparison.Ordinal))
+                    continue;
+
+                RemoteCampaignPlayerRecord record;
+                if (!RemoteCampaignPlayerRegistry.TryGet(
+                        pending.ClientId,
+                        out record) ||
+                    record == null ||
+                    pending.Data == null ||
+                    !string.Equals(
+                        pending.Data.PartyId,
+                        record.PartyId,
+                        StringComparison.Ordinal))
+                    continue;
+
+                if (!MpcClientPartyRosterMirror.ApplyAuthorizedGuestRoster(
+                    pending.Data,
+                    record))
+                {
+                    /*
+                     * Keep the authoritative host roster when the party
+                     * is currently in battle or temporarily unavailable.
+                     * The guest periodically resends its local roster.
+                     */
+                    continue;
+                }
+            }
         }
 
         public static void EnqueuePlayerAction(
@@ -10252,6 +10349,8 @@ namespace MultiplayerCampaignRebuildLayer
         }
 
         private static float ClientTimer;
+        private static float ClientRosterTimer;
+        private static int LastGuestRosterHash = int.MinValue;
         private static float HostTimer;
         private static float RosterTimer;
         private static float RelationsTimer;
@@ -10272,6 +10371,7 @@ namespace MultiplayerCampaignRebuildLayer
 
                 ProcessPendingJoins();
                 ProcessPendingMoves();
+                ProcessPendingGuestPartyRosters();
                 MpcHostCampaignSaveTransfer.Tick(dt);
 
                 CharacterSlotStore.EnsureLoaded();
@@ -10293,6 +10393,13 @@ namespace MultiplayerCampaignRebuildLayer
                         ClientTimer = 0f;
                         SendLocalState(client);
                         ApplyHostClock(dt);
+                    }
+
+                    ClientRosterTimer += ClampDt(dt);
+                    if (ClientRosterTimer >= 1.0f)
+                    {
+                        ClientRosterTimer = 0f;
+                        SendGuestPartyRoster(client, false);
                     }
                 }
 
@@ -10393,6 +10500,33 @@ namespace MultiplayerCampaignRebuildLayer
         {
             return !float.IsNaN(x) && !float.IsInfinity(x) &&
                    !float.IsNaN(y) && !float.IsInfinity(y);
+        }
+
+        private static void SendGuestPartyRoster(
+            MultiplayerNetworkClient client,
+            bool force)
+        {
+            if (client == null || !client.IsConnected ||
+                !client.IsWorldLoaded || !MultiplayerSessionState.IsClient ||
+                Campaign.Current == null || MobileParty.MainParty == null)
+                return;
+
+            MobileParty party = MobileParty.MainParty;
+            int hash = MpcPartyRosterCodec.ComputeHash(party);
+
+            if (!force && hash == LastGuestRosterHash)
+                return;
+
+            byte[] payload = MpcPartyRosterCodec.Encode(party);
+            if (payload == null || payload.Length == 0)
+                return;
+
+            client.Send(
+                NetworkPacketType.PartyRoster,
+                payload
+            );
+
+            LastGuestRosterHash = hash;
         }
 
         private static void SendLocalState(MultiplayerNetworkClient client)
@@ -10846,6 +10980,8 @@ namespace MultiplayerCampaignRebuildLayer
         public static void Clear()
         {
             ClientTimer = 0f;
+            ClientRosterTimer = 0f;
+            LastGuestRosterHash = int.MinValue;
             HostTimer = 0f;
             RosterTimer = 0f;
             RelationsTimer = 0f;
