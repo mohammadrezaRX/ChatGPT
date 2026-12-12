@@ -24,6 +24,7 @@ using HarmonyLib;
 // Thematic MPC module. Original declarations are preserved and grouped by responsibility.
 
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.Settlements;
 using BinaryReader = System.IO.BinaryReader;
 using HarmonyLib;
 using Helpers;
