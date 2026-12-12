@@ -3866,6 +3866,38 @@ namespace MultiplayerCampaign
         public override void SyncData(
             IDataStore dataStore)
         {
+            /*
+             * The remote player's real Hero/Clan/MobileParty are part
+             * of the authoritative Campaign save. Persist their IDs so
+             * a reconnect reuses those entities instead of creating
+             * duplicates.
+             */
+            string remotePlayers =
+                MultiplayerCampaignRebuildLayer
+                    .RemoteCampaignPlayerRegistry
+                    .Serialize();
+
+            dataStore.SyncData(
+                "mcc_lan_remote_players_v1",
+                ref remotePlayers
+            );
+
+            if (!string.IsNullOrWhiteSpace(remotePlayers))
+            {
+                try
+                {
+                    MultiplayerCampaignRebuildLayer
+                        .RemoteCampaignPlayerRegistry
+                        .Deserialize(remotePlayers);
+                }
+                catch (Exception ex)
+                {
+                    HostConsole.WriteLine(
+                        "[!] Could not restore remote-player records: " +
+                        ex.Message
+                    );
+                }
+            }
         }
     }
 
