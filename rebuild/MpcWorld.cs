@@ -1445,38 +1445,7 @@ namespace MultiplayerCampaignRebuildLayer
     }
 
 // ============================================================
-// WORLD TRANSFER FIXES
-// ============================================================
-
-// ============================================================
-// CONSOLIDATED NETWORK FIXES
-// ============================================================
-
-// --- MpcWorldTransferGuard.cs ---
-
-
-    [HarmonyPatch(typeof(HostClientConnection), "SendWorldSafelyAsync")]
-    
-
-    [HarmonyPatch(typeof(HostClientConnection), "Close")]
-    
-
-
-// --- MpcWorldTransferBridge.cs ---
-
-
-
-// --- MpcWorldTransferRuntimeFix.cs ---
-
-
-    [HarmonyPatch(typeof(WorldTransferHostService), "Send")]
-    
-
-    [HarmonyPatch(typeof(HostClientConnection), "Close")]
-    
-
 }
-
 
 namespace MultiplayerCampaignRebuildLayer
 {
