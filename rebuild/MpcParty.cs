@@ -772,9 +772,10 @@ namespace MultiplayerCampaignRebuildLayer
                 TextObject clanName = new TextObject(cleanName + "'s Clan");
                 clan.ChangeClanName(clanName, clanName);
                 clan.Culture = culture;
-                clan.Banner = Banner.CreateRandomClanBanner(
-                    Math.Abs(clientId.GetHashCode()) + 1
-                );
+                int bannerSeed = (int)(
+                    Math.Abs((long)clientId.GetHashCode()) % int.MaxValue
+                ) + 1;
+                clan.Banner = Banner.CreateRandomClanBanner(bannerSeed);
                 clan.IsNoble = true;
                 clan.SetInitialHomeSettlement(home);
                 clan.CalculateMidSettlement();
