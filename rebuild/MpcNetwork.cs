@@ -8931,6 +8931,17 @@ namespace MultiplayerCampaign
             }
         }
 
+        public void MarkWorldLoaded()
+        {
+            _worldLoaded = true;
+            _worldReady = true;
+
+            MultiplayerSessionState.SetWorldReady(true);
+            MultiplayerConnectionStatus.Set(
+                MultiplayerConnectionState.Ready
+            );
+        }
+
         public void SetViewModel(
             MultiplayerCampaignVM vm)
         {
@@ -9350,6 +9361,9 @@ namespace MultiplayerCampaign
                         _vm?.SetStatus(
                             "MCC RECEIVED - LOADING..."
                         );
+
+                        MultiplayerWorldTransfer
+                            .FinishClientLoad();
                     }
 
                     break;
