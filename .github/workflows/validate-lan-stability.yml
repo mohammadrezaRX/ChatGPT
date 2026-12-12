@@ -1,0 +1,42 @@
+name: Validate LAN Stability
+
+on:
+  push:
+    branches:
+      - lan-two-player-stability
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore rebuild/MultiplayerCampaignRebuild.csproj
+
+      - name: Build
+        run: dotnet build rebuild/MultiplayerCampaignRebuild.csproj --configuration Release --no-restore
+
+      - name: Verify DLL
+        shell: pwsh
+        run: |
+          $dll = 'rebuild/bin/Release/netstandard2.0/MultiplayerCampaign.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL was not produced.' }
+          if ((Get-Item $dll).Length -le 0) { throw 'DLL is empty.' }
+
+      - name: Upload test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiplayerCampaign-LAN-stability
+          path: rebuild/bin/Release/netstandard2.0/MultiplayerCampaign.dll
+          if-no-files-found: error
