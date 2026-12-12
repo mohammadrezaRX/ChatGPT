@@ -10457,6 +10457,12 @@ namespace MultiplayerCampaignRebuildLayer
 
         public static void Clear()
         {
+            // Do not let requests from an ended session leak into the next
+            // campaign or keep stale HostClientConnection objects alive.
+            while (PendingJoins.TryDequeue(out _)) { }
+            while (PendingMoves.TryDequeue(out _)) { }
+            while (PendingGuestRosters.TryDequeue(out _)) { }
+
             ClientTimer = 0f;
             ClientRosterTimer = 0f;
             LastGuestRosterHash = int.MinValue;
@@ -10915,7 +10921,6 @@ internal static class MpcNetworkReconnectController
             try { HandshakeState.Reset(); } catch { }
             try { NetworkIdentityService.Reset(); } catch { }
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Connecting); } catch { }
-            try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
         }
 
