@@ -5116,10 +5116,27 @@ namespace MultiplayerCampaign
         {
             try
             {
-                if (party == null) return false;
-                if (MultiplayerSessionState.IsClient && party == TaleWorlds.CampaignSystem.Party.MobileParty.MainParty) return false;
-                return true;
-            } catch { return false; }
+                if (party == null || !party.IsActive)
+                    return false;
+
+                if (!MultiplayerSessionState.IsClient)
+                    return true;
+
+                string expectedPartyId =
+                    MultiplayerCampaignRebuildLayer.MpcSession.HostPartyId;
+
+                return
+                    !string.IsNullOrWhiteSpace(expectedPartyId) &&
+                    party == TaleWorlds.CampaignSystem.Party.MobileParty.MainParty &&
+                    string.Equals(party.StringId, expectedPartyId, StringComparison.Ordinal) &&
+                    TaleWorlds.CampaignSystem.Hero.MainHero != null &&
+                    party.LeaderHero == TaleWorlds.CampaignSystem.Hero.MainHero &&
+                    party == MultiplayerCampaignRebuildLayer.MpcClientParty.ActiveParty;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
