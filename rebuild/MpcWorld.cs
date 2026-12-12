@@ -2806,3 +2806,289 @@ namespace MultiplayerCampaignRebuildLayer
         }
     }
 }
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    internal sealed class MpcPartyGroupData
+    {
+        public string Key;
+        public readonly List<string> Parties = new List<string>();
+    }
+
+    internal sealed class MpcWorldRelationsData
+    {
+        public long Revision;
+        public readonly List<MpcPartyGroupData> Sieges = new List<MpcPartyGroupData>();
+        public readonly List<MpcPartyGroupData> Armies = new List<MpcPartyGroupData>();
+        public readonly List<MpcPartyGroupData> Attached = new List<MpcPartyGroupData>();
+        public readonly List<MpcPartyGroupData> Inside = new List<MpcPartyGroupData>();
+        public readonly List<string> Fighting = new List<string>();
+    }
+
+    internal static class MpcWorldRelationsCodec
+    {
+        private const string Magic = "MPCREL1";
+        private const int MaxGroups = 4096;
+        private const int MaxPartyIds = 8192;
+        private const int MaxPayload = 1024 * 1024;
+
+        public static MpcWorldRelationsData Capture(long revision)
+        {
+            if (Campaign.Current == null)
+                return null;
+
+            MpcWorldRelationsData state = new MpcWorldRelationsData
+            {
+                Revision = revision
+            };
+
+            Dictionary<string, MpcPartyGroupData> sieges =
+                new Dictionary<string, MpcPartyGroupData>(StringComparer.Ordinal);
+            Dictionary<string, MpcPartyGroupData> armies =
+                new Dictionary<string, MpcPartyGroupData>(StringComparer.Ordinal);
+            Dictionary<string, MpcPartyGroupData> attached =
+                new Dictionary<string, MpcPartyGroupData>(StringComparer.Ordinal);
+            Dictionary<string, MpcPartyGroupData> inside =
+                new Dictionary<string, MpcPartyGroupData>(StringComparer.Ordinal);
+
+            foreach (MobileParty party in MobileParty.All)
+            {
+                if (party == null || !party.IsActive ||
+                    string.IsNullOrWhiteSpace(party.StringId))
+                    continue;
+
+                if (party.MapEvent != null)
+                    state.Fighting.Add(party.StringId);
+
+                Settlement besieged = party.BesiegedSettlement;
+                if (besieged != null)
+                {
+                    MpcPartyGroupData group = GetOrCreate(
+                        sieges,
+                        besieged.StringId
+                    );
+
+                    bool isLeader = besieged.SiegeEvent != null &&
+                        besieged.SiegeEvent.BesiegerCamp != null &&
+                        besieged.SiegeEvent.BesiegerCamp.LeaderParty == party;
+
+                    if (isLeader)
+                        group.Parties.Insert(0, party.StringId);
+                    else
+                        group.Parties.Add(party.StringId);
+                }
+
+                if (party.CurrentSettlement != null &&
+                    !party.IsGarrison && !party.IsMilitia)
+                {
+                    GetOrCreate(
+                        inside,
+                        party.CurrentSettlement.StringId
+                    ).Parties.Add(party.StringId);
+                }
+
+                if (party.Army != null && party.Army.LeaderParty == party)
+                {
+                    MpcPartyGroupData armyGroup =
+                        GetOrCreate(armies, party.StringId);
+
+                    foreach (MobileParty member in party.Army.Parties)
+                    {
+                        if (member != null && member != party &&
+                            !string.IsNullOrWhiteSpace(member.StringId))
+                            armyGroup.Parties.Add(member.StringId);
+                    }
+
+                    MpcPartyGroupData attachedGroup =
+                        GetOrCreate(attached, party.StringId);
+
+                    foreach (MobileParty member in party.AttachedParties)
+                    {
+                        if (member != null &&
+                            !string.IsNullOrWhiteSpace(member.StringId))
+                            attachedGroup.Parties.Add(member.StringId);
+                    }
+                }
+            }
+
+            CopyGroups(sieges, state.Sieges);
+            CopyGroups(armies, state.Armies);
+            CopyGroups(attached, state.Attached);
+            CopyGroups(inside, state.Inside);
+
+            return state;
+        }
+
+        private static MpcPartyGroupData GetOrCreate(
+            Dictionary<string, MpcPartyGroupData> map,
+            string key)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+                return new MpcPartyGroupData();
+
+            MpcPartyGroupData group;
+            if (!map.TryGetValue(key, out group))
+            {
+                group = new MpcPartyGroupData { Key = key };
+                map.Add(key, group);
+            }
+
+            return group;
+        }
+
+        private static void CopyGroups(
+            Dictionary<string, MpcPartyGroupData> source,
+            List<MpcPartyGroupData> destination)
+        {
+            foreach (KeyValuePair<string, MpcPartyGroupData> pair in source)
+            {
+                pair.Value.Parties.Sort(StringComparer.Ordinal);
+                destination.Add(pair.Value);
+            }
+        }
+
+        public static byte[] Encode(MpcWorldRelationsData state)
+        {
+            if (state == null)
+                return null;
+
+            using (MemoryStream stream = new MemoryStream())
+            using (System.IO.BinaryWriter writer =
+                new System.IO.BinaryWriter(stream, Encoding.UTF8, true))
+            {
+                writer.Write(Magic);
+                writer.Write(state.Revision);
+                WriteGroups(writer, state.Sieges);
+                WriteGroups(writer, state.Armies);
+                WriteGroups(writer, state.Attached);
+                WriteGroups(writer, state.Inside);
+
+                writer.Write(Math.Min(state.Fighting.Count, MaxPartyIds));
+                for (int i = 0; i < state.Fighting.Count && i < MaxPartyIds; i++)
+                    writer.Write(state.Fighting[i] ?? "");
+
+                writer.Flush();
+                byte[] result = stream.ToArray();
+                return result.Length <= MaxPayload ? result : null;
+            }
+        }
+
+        private static void WriteGroups(
+            System.IO.BinaryWriter writer,
+            List<MpcPartyGroupData> groups)
+        {
+            int count = Math.Min(groups != null ? groups.Count : 0, MaxGroups);
+            writer.Write(count);
+
+            for (int i = 0; i < count; i++)
+            {
+                MpcPartyGroupData group = groups[i];
+                writer.Write(group != null ? group.Key ?? "" : "");
+
+                int partyCount = Math.Min(
+                    group != null && group.Parties != null ? group.Parties.Count : 0,
+                    MaxPartyIds
+                );
+
+                writer.Write(partyCount);
+                for (int j = 0; j < partyCount; j++)
+                    writer.Write(group.Parties[j] ?? "");
+            }
+        }
+
+        public static bool TryDecode(
+            byte[] payload,
+            out MpcWorldRelationsData state)
+        {
+            state = null;
+
+            if (payload == null || payload.Length == 0 ||
+                payload.Length > MaxPayload)
+                return false;
+
+            try
+            {
+                using (MemoryStream stream = new MemoryStream(payload))
+                using (System.IO.BinaryReader reader =
+                    new System.IO.BinaryReader(stream, Encoding.UTF8, true))
+                {
+                    if (reader.ReadString() != Magic)
+                        return false;
+
+                    MpcWorldRelationsData parsed = new MpcWorldRelationsData
+                    {
+                        Revision = reader.ReadInt64()
+                    };
+
+                    if (!ReadGroups(reader, parsed.Sieges) ||
+                        !ReadGroups(reader, parsed.Armies) ||
+                        !ReadGroups(reader, parsed.Attached) ||
+                        !ReadGroups(reader, parsed.Inside))
+                        return false;
+
+                    int fightingCount = reader.ReadInt32();
+                    if (fightingCount < 0 || fightingCount > MaxPartyIds)
+                        return false;
+
+                    for (int i = 0; i < fightingCount; i++)
+                    {
+                        string id = reader.ReadString();
+                        if (string.IsNullOrWhiteSpace(id) || id.Length > 256)
+                            return false;
+
+                        parsed.Fighting.Add(id);
+                    }
+
+                    if (stream.Position != stream.Length)
+                        return false;
+
+                    state = parsed;
+                    return true;
+                }
+            }
+            catch
+            {
+                state = null;
+                return false;
+            }
+        }
+
+        private static bool ReadGroups(
+            System.IO.BinaryReader reader,
+            List<MpcPartyGroupData> destination)
+        {
+            int groupCount = reader.ReadInt32();
+            if (groupCount < 0 || groupCount > MaxGroups)
+                return false;
+
+            for (int i = 0; i < groupCount; i++)
+            {
+                MpcPartyGroupData group = new MpcPartyGroupData
+                {
+                    Key = reader.ReadString()
+                };
+
+                if (string.IsNullOrWhiteSpace(group.Key) || group.Key.Length > 256)
+                    return false;
+
+                int partyCount = reader.ReadInt32();
+                if (partyCount < 0 || partyCount > MaxPartyIds)
+                    return false;
+
+                for (int j = 0; j < partyCount; j++)
+                {
+                    string partyId = reader.ReadString();
+                    if (string.IsNullOrWhiteSpace(partyId) || partyId.Length > 256)
+                        return false;
+
+                    group.Parties.Add(partyId);
+                }
+
+                destination.Add(group);
+            }
+
+            return true;
+        }
+    }
+}
