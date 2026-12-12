@@ -5367,7 +5367,7 @@ namespace MultiplayerCampaignRebuildLayer
         }
 
         public static byte[] EncodeTime(
-            double timeMs,
+            long campaignTicks,
             float campaignDt,
             int speed,
             int mode,
@@ -5379,7 +5379,7 @@ namespace MultiplayerCampaignRebuildLayer
                 writer.Write(Magic);
                 writer.Write(Time);
                 writer.Write(revision);
-                writer.Write(timeMs);
+                writer.Write(campaignTicks);
                 writer.Write(campaignDt);
                 writer.Write(speed);
                 writer.Write(mode);
@@ -5450,7 +5450,7 @@ namespace MultiplayerCampaignRebuildLayer
             byte[] payload,
             out byte kind,
             out PlayerSyncState state,
-            out double timeMs,
+            out long campaignTicks,
             out float campaignDt,
             out int speed,
             out int mode,
@@ -5459,7 +5459,7 @@ namespace MultiplayerCampaignRebuildLayer
         {
             kind = 0;
             state = null;
-            timeMs = 0d;
+            campaignTicks = 0L;
             campaignDt = 0f;
             speed = 1;
             mode = 0;
@@ -5505,7 +5505,7 @@ namespace MultiplayerCampaignRebuildLayer
 
                     if (kind == Time)
                     {
-                        timeMs = reader.ReadDouble();
+                        campaignTicks = reader.ReadInt64();
                         campaignDt = reader.ReadSingle();
                         speed = reader.ReadInt32();
                         mode = reader.ReadInt32();
