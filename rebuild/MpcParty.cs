@@ -1927,7 +1927,16 @@ namespace MultiplayerCampaignRebuildLayer
                     continue;
 
                 Army army = leader.Army;
-                if (army == null || army.LeaderParty != leader)
+
+                /*
+                 * If this party already follows another army, do not
+                 * accidentally create a second army around it. The
+                 * host's snapshot will first move it out of that army.
+                 */
+                if (army != null && army.LeaderParty != leader)
+                    continue;
+
+                if (army == null)
                 {
                     Kingdom kingdom = leader.ActualClan != null
                         ? leader.ActualClan.Kingdom
@@ -1971,7 +1980,7 @@ namespace MultiplayerCampaignRebuildLayer
                             new object[] { kingdom, leader, armyType }
                         ) as Army;
 
-                        if (army == null)
+                        if (army == null || army.LeaderParty != leader)
                             continue;
                     }
                     catch
