@@ -8766,18 +8766,45 @@ namespace MultiplayerCampaign
             string ip,
             CancellationToken token)
         {
+            TcpClient client = null;
+
             try
             {
-                TcpClient client =
+                client =
                     new TcpClient();
 
                 client.NoDelay =
                     true;
 
-                await client.ConnectAsync(
-                    ip,
-                    25565
-                );
+                Task connectTask =
+                    client.ConnectAsync(
+                        ip,
+                        25565
+                    );
+
+                Task timeoutTask =
+                    Task.Delay(
+                        TimeSpan.FromSeconds(8),
+                        token
+                    );
+
+                Task completedTask =
+                    await Task.WhenAny(
+                        connectTask,
+                        timeoutTask
+                    );
+
+                if (completedTask != connectTask)
+                {
+                    client.Close();
+                    token.ThrowIfCancellationRequested();
+
+                    throw new TimeoutException(
+                        "The host did not respond within 8 seconds."
+                    );
+                }
+
+                await connectTask;
 
                 if (
                     token.IsCancellationRequested)
@@ -8830,13 +8857,44 @@ namespace MultiplayerCampaign
             }
             finally
             {
-                IsConnected =
-                    false;
+                if (!token.IsCancellationRequested)
+                {
+                    IsConnected = false;
+                    _worldReady = false;
+                    _worldLoaded = false;
+
+                    try
+                    {
+                        _stream?.Close();
+                    }
+                    catch
+                    {
+                    }
+
+                    try
+                    {
+                        client?.Close();
+                    }
+                    catch
+                    {
+                    }
+
+                    _stream = null;
+                    _tcpClient = null;
+
+                    while (_incoming.TryDequeue(out _))
+                    {
+                    }
+
+                    HandshakeState.Reset();
+                    NetworkIdentityService.Reset();
+                    MultiplayerSessionState.Reset();
+                    MultiplayerConnectionStatus.Reset();
+                }
 
                 lock (_connectionLock)
                 {
-                    _connectionRunning =
-                        false;
+                    _connectionRunning = false;
                 }
             }
         }
@@ -9379,6 +9437,11 @@ namespace MultiplayerCampaign
             {
                 DisconnectInternal();
             }
+
+            HandshakeState.Reset();
+            NetworkIdentityService.Reset();
+            MultiplayerSessionState.Reset();
+            MultiplayerConnectionStatus.Reset();
         }
 
         private void DisconnectInternal()
@@ -9429,6 +9492,9 @@ namespace MultiplayerCampaign
                     out _))
             {
             }
+
+            HandshakeState.Reset();
+            NetworkIdentityService.Reset();
         }
     }
 
