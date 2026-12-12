@@ -364,6 +364,27 @@ internal sealed class HostClientConnection
                 );
                 break;
 
+            case NetworkPacketType.WorldPartySnapshot:
+                if (Ready)
+                {
+                    try
+                    {
+                        MultiplayerCampaignRebuildLayer.MpcNetworkRuntime
+                            .ProcessNetworkPayload(
+                                payload,
+                                false
+                            );
+                    }
+                    catch (Exception ex)
+                    {
+                        HostConsole.WriteLine(
+                            "[!] World sync packet error: " +
+                            ex.Message
+                        );
+                    }
+                }
+                break;
+
             case NetworkPacketType.ResyncRequest:
                 HandleResyncRequest();
                 break;
@@ -9307,10 +9328,21 @@ namespace MultiplayerCampaign
                     break;
 
                 case NetworkPacketType.WorldPartySnapshot:
-                    WorldPartySynchronizer
-                        .EnqueueSnapshot(
-                            message.Payload
+                    try
+                    {
+                        MultiplayerCampaignRebuildLayer.MpcNetworkRuntime
+                            .ProcessNetworkPayload(
+                                message.Payload,
+                                true
+                            );
+                    }
+                    catch (Exception ex)
+                    {
+                        HostConsole.WriteLine(
+                            "[!] World sync packet error: " +
+                            ex.Message
                         );
+                    }
                     break;
 
                 case NetworkPacketType.Error:
@@ -9795,7 +9827,7 @@ namespace MultiplayerCampaignRebuildLayer
 
                 if (connected && worldLoaded)
                 {
-                    MpcClientParty.Ensure();
+                    MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
                     ClientTimer += ClampDt(dt);
                     if (ClientTimer >= 0.10f)
                     {
@@ -10701,6 +10733,38 @@ internal static class MpcNetworkReconnectController
                 __instance,
                 ip);
 
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(MultiplayerCampaign.MultiplayerCampaignBehavior), "OnCampaignTick")]
+    internal static class MpcNetworkRuntimeCampaignTickPatch
+    {
+        private static void Postfix(float dt)
+        {
+            try
+            {
+                MpcNetworkRuntime.Tick(dt);
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] Multiplayer sync tick failed: " +
+                    ex.Message
+                );
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(MultiplayerNetworkClient), "SendLocalPlayerState")]
+    internal static class MpcDisableLegacySnapshotSenderPatch
+    {
+        private static bool Prefix()
+        {
+            /*
+             * MpcNetworkRuntime sends the authoritative compact
+             * player snapshot. Suppress the older duplicate format.
+             */
             return false;
         }
     }
