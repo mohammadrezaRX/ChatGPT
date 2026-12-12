@@ -34,6 +34,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.Sockets;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -7266,6 +7267,104 @@ public sealed class MultiplayerCampaignHost
                 : hostName.Trim();
     }
 
+    private static bool IsLocalNetworkPeer(
+        IPAddress remoteAddress)
+    {
+        if (remoteAddress == null)
+        {
+            return false;
+        }
+
+        if (remoteAddress.IsIPv4MappedToIPv6)
+        {
+            remoteAddress = remoteAddress.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(remoteAddress))
+        {
+            return true;
+        }
+
+        byte[] remoteBytes =
+            remoteAddress.GetAddressBytes();
+
+        if (remoteBytes.Length != 4)
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (NetworkInterface adapter in
+                NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                IPInterfaceProperties properties =
+                    adapter.GetIPProperties();
+
+                foreach (UnicastIPAddressInformation unicast in
+                    properties.UnicastAddresses)
+                {
+                    IPAddress localAddress =
+                        unicast.Address;
+
+                    if (localAddress == null ||
+                        localAddress.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        continue;
+                    }
+
+                    IPAddress subnetMask =
+                        unicast.IPv4Mask;
+
+                    if (subnetMask == null)
+                    {
+                        continue;
+                    }
+
+                    byte[] localBytes =
+                        localAddress.GetAddressBytes();
+
+                    byte[] maskBytes =
+                        subnetMask.GetAddressBytes();
+
+                    if (localBytes.Length != 4 ||
+                        maskBytes.Length != 4)
+                    {
+                        continue;
+                    }
+
+                    bool sameSubnet = true;
+
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if ((remoteBytes[i] & maskBytes[i]) !=
+                            (localBytes[i] & maskBytes[i]))
+                        {
+                            sameSubnet = false;
+                            break;
+                        }
+                    }
+
+                    if (sameSubnet)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // If interface enumeration fails, deny the peer.
+        }
+
+        return false;
+    }
+
 
     /*
      * ========================================================
@@ -7348,6 +7447,16 @@ public sealed class MultiplayerCampaignHost
 
                 tcpClient.NoDelay =
                     true;
+
+                IPEndPoint remoteEndpoint =
+                    tcpClient.Client.RemoteEndPoint as IPEndPoint;
+
+                if (remoteEndpoint == null ||
+                    !IsLocalNetworkPeer(remoteEndpoint.Address))
+                {
+                    tcpClient.Close();
+                    continue;
+                }
 
                 HostClientConnection client =
                     new HostClientConnection(
