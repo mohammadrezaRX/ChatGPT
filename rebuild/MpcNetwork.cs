@@ -11204,6 +11204,16 @@ internal static class MpcNetworkReconnectController
 
                 if (Campaign.Current != null)
                 {
+                    try
+                    {
+                        Campaign.Current.SetTimeControlModeLock(false);
+                        Campaign.Current.TimeControlMode =
+                            (CampaignTimeControlMode)3;
+                    }
+                    catch
+                    {
+                    }
+
                     HostConsole.WriteLine(
                         "[!] Host connection lost. Returning to the main menu."
                     );
@@ -11313,19 +11323,8 @@ internal static class MpcNetworkReconnectController
             }
             catch { }
 
-            try
-            {
-                if (Campaign.Current != null)
-                {
-                    Campaign.Current.SetTimeControlModeLock(false);
-                    Campaign.Current.TimeControlMode =
-                        (CampaignTimeControlMode)3;
-                }
-            }
-            catch
-            {
-            }
-
+            // Campaign/game-state changes are handled by ProcessPendingClientExit
+            // on the main game thread, not from this network completion thread.
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Disconnected); } catch { }
         }
 
