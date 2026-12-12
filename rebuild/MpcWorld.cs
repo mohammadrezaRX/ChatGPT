@@ -2563,7 +2563,7 @@ namespace MultiplayerCampaignRebuildLayer
             BindingPlayer
         }
 
-        private const string ClientSaveNamePrefix = "mcc_g_";
+        private const string ClientSaveName = "mcc_lan_guest";
         private static readonly object Sync = new object();
         private static string _clientSaveName;
         private static LoadPhase _phase;
@@ -2630,7 +2630,7 @@ namespace MultiplayerCampaignRebuildLayer
                 return false;
             }
 
-            string clientSaveName = ClientSaveNamePrefix + Guid.NewGuid().ToString("N");
+            string clientSaveName = ClientSaveName;
 
             lock (Sync)
             {
@@ -2645,6 +2645,22 @@ namespace MultiplayerCampaignRebuildLayer
                         throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                     Directory.CreateDirectory(directory);
+
+                    bool deletedByGame = false;
+                    try
+                    {
+                        deletedByGame = MBSaveLoad.DeleteSaveGame(clientSaveName);
+                    }
+                    catch
+                    {
+                    }
+
+                    if (!deletedByGame && File.Exists(clientSavePath))
+                        File.Delete(clientSavePath);
+
+                    if (File.Exists(clientSavePath))
+                        throw new IOException("The previous guest transfer save could not be replaced.");
+
                     File.WriteAllBytes(clientSavePath, saveBytes);
 
                     if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
@@ -2882,10 +2898,7 @@ namespace MultiplayerCampaignRebuildLayer
                     _heroId = "";
                     _clanId = "";
                     _partyId = "";
-                    _clientSaveName = null;
                 }
-
-                CleanupTemporarySave(clientSaveName);
 
                 HostConsole.WriteLine(
                     "[*] Bound to real host campaign entities: hero=" +
