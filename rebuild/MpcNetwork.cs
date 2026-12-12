@@ -9460,7 +9460,7 @@ namespace MultiplayerCampaign
             HandshakeState
                 .SetWelcome(assignedId);
 
-            MpcSession.SetRemoteEntities(
+            MultiplayerCampaignRebuildLayer.MpcSession.SetRemoteEntities(
                 heroId,
                 clanId,
                 partyId
@@ -10018,7 +10018,6 @@ namespace MultiplayerCampaignRebuildLayer
 
                 ProcessPendingJoins();
                 MpcHostCampaignSaveTransfer.Tick(dt);
-                MpcClientCampaignTransfer.Tick(dt);
 
                 CharacterSlotStore.EnsureLoaded();
 
