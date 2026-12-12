@@ -3093,3 +3093,82 @@ namespace MultiplayerCampaignRebuildLayer
         }
     }
 }
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    internal static class MpcCampaignTimeAccess
+    {
+        private const BindingFlags Any =
+            BindingFlags.Instance |
+            BindingFlags.Public |
+            BindingFlags.NonPublic;
+
+        private static readonly PropertyInfo NumTicksProperty =
+            typeof(CampaignTime).GetProperty(
+                "NumTicks",
+                BindingFlags.Instance |
+                BindingFlags.Public |
+                BindingFlags.NonPublic
+            );
+
+        private static readonly PropertyInfo MapTimeTrackerProperty =
+            typeof(Campaign).GetProperty(
+                "MapTimeTracker",
+                BindingFlags.Instance |
+                BindingFlags.Public |
+                BindingFlags.NonPublic
+            );
+
+        private static FieldInfo _trackerTicksField;
+
+        public static long GetTicks()
+        {
+            try
+            {
+                if (NumTicksProperty == null)
+                    return 0L;
+
+                object value = NumTicksProperty.GetValue(CampaignTime.Now);
+                return value is long ticks ? ticks : 0L;
+            }
+            catch
+            {
+                return 0L;
+            }
+        }
+
+        public static bool SetTicks(long ticks)
+        {
+            try
+            {
+                if (Campaign.Current == null || MapTimeTrackerProperty == null)
+                    return false;
+
+                object tracker =
+                    MapTimeTrackerProperty.GetValue(Campaign.Current);
+
+                if (tracker == null)
+                    return false;
+
+                if (_trackerTicksField == null)
+                {
+                    _trackerTicksField = tracker.GetType().GetField(
+                        "_numTicks",
+                        Any
+                    );
+                }
+
+                if (_trackerTicksField == null)
+                    return false;
+
+                _trackerTicksField.SetValue(tracker, ticks);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+}
