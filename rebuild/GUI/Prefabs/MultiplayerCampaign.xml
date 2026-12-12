@@ -1,3 +1,4 @@
+<Prefab>
 <Window>
   <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="background_1">
     <Children>
@@ -74,3 +75,4 @@
     </Children>
   </Widget>
 </Window>
+</Prefab>
