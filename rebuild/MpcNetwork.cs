@@ -3101,25 +3101,37 @@ internal static class SessionHandshake
         string assignedId,
         string message)
     {
+        return BuildWelcome(
+            assignedId,
+            message,
+            "",
+            "",
+            ""
+        );
+    }
+
+    public static byte[] BuildWelcome(
+        string assignedId,
+        string message,
+        string heroId,
+        string clanId,
+        string partyId)
+    {
         return
             NetworkProtocol.CreatePayload(
                 writer =>
                 {
-                    writer.Write(
-                        assignedId ??
-                        ""
-                    );
+                    writer.Write(assignedId ?? "");
 
                     writer.Write(
-                        NetworkUtilities.SafeName(
-                            message
-                        )
+                        NetworkUtilities.SafeName(message)
                     );
 
-                    writer.Write(
-                        MultiplayerSessionId
-                            .Get()
-                    );
+                    writer.Write(MultiplayerSessionId.Get());
+
+                    writer.Write(heroId ?? "");
+                    writer.Write(clanId ?? "");
+                    writer.Write(partyId ?? "");
                 }
             );
     }
@@ -3145,50 +3157,63 @@ internal static class SessionHandshake
         out string message,
         out string sessionId)
     {
+        string heroId;
+        string clanId;
+        string partyId;
+
+        return ReadWelcome(
+            payload,
+            out assignedId,
+            out message,
+            out sessionId,
+            out heroId,
+            out clanId,
+            out partyId
+        );
+    }
+
+    public static bool ReadWelcome(
+        byte[] payload,
+        out string assignedId,
+        out string message,
+        out string sessionId,
+        out string heroId,
+        out string clanId,
+        out string partyId)
+    {
         assignedId = null;
         message = "";
         sessionId = null;
+        heroId = "";
+        clanId = "";
+        partyId = "";
 
-        if (
-            payload == null ||
-            payload.Length == 0 ||
-            payload.Length > 2048)
-        {
+        if (payload == null || payload.Length == 0 || payload.Length > 4096)
             return false;
-        }
 
         try
         {
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                BinaryReader reader =
-                    new BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
+            using (MemoryStream stream = new MemoryStream(payload))
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
             {
-                assignedId =
-                    reader.ReadString();
+                assignedId = reader.ReadString();
+                message = reader.ReadString();
 
-                message =
-                    reader.ReadString();
+                if (stream.Position < stream.Length)
+                    sessionId = reader.ReadString();
 
-                if (
-                    stream.Position <
-                    stream.Length)
-                {
-                    sessionId =
-                        reader.ReadString();
-                }
+                if (stream.Position < stream.Length)
+                    heroId = reader.ReadString();
+
+                if (stream.Position < stream.Length)
+                    clanId = reader.ReadString();
+
+                if (stream.Position < stream.Length)
+                    partyId = reader.ReadString();
 
                 return
-                    !string.IsNullOrWhiteSpace(
-                        assignedId) &&
-                    !string.IsNullOrWhiteSpace(
-                        sessionId);
+                    !string.IsNullOrWhiteSpace(assignedId) &&
+                    !string.IsNullOrWhiteSpace(sessionId);
             }
         }
         catch
@@ -9379,12 +9404,18 @@ namespace MultiplayerCampaign
             string assignedId;
             string message;
             string sessionId;
+            string heroId;
+            string clanId;
+            string partyId;
 
             if (!SessionHandshake.ReadWelcome(
                     payload,
                     out assignedId,
                     out message,
-                    out sessionId))
+                    out sessionId,
+                    out heroId,
+                    out clanId,
+                    out partyId))
             {
                 _vm?.SetStatus(
                     "INVALID SESSION WELCOME"
@@ -9401,36 +9432,38 @@ namespace MultiplayerCampaign
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(heroId) ||
+                string.IsNullOrWhiteSpace(clanId) ||
+                string.IsNullOrWhiteSpace(partyId))
+            {
+                _vm?.SetStatus("HOST DID NOT PROVIDE CAMPAIGN CHARACTER IDS");
+                return;
+            }
+
             NetworkIdentityService
-                .SetAssignedId(
-                    assignedId
-                );
+                .SetAssignedId(assignedId);
 
             HandshakeState
-                .SetWelcome(
-                    assignedId
-                );
+                .SetWelcome(assignedId);
 
-            _worldLoaded = true;
-            _worldReady = true;
-
-            MultiplayerSessionState
-                .SetWorldReady(
-                    true
-                );
-
-            MultiplayerConnectionStatus
-                .Set(
-                    MultiplayerConnectionState
-                        .Ready
-                );
-
-            _vm?.SetStatus(
-                "JOINED " +
-                MultiplayerSessionId.Get()
+            MpcSession.SetRemoteEntities(
+                heroId,
+                clanId,
+                partyId
             );
 
-            SendPlayerReady();
+            _worldLoaded = false;
+            _worldReady = false;
+
+            MultiplayerSessionState
+                .SetWorldReady(false);
+
+            MultiplayerConnectionStatus
+                .Set(MultiplayerConnectionState.SynchronizingWorld);
+
+            _vm?.SetStatus(
+                "JOINED HOST - RECEIVING CAMPAIGN"
+            );
         }
 
         private void HandleWorldJoinAck(
@@ -9706,6 +9739,37 @@ namespace MultiplayerCampaignRebuildLayer
         private static int SelectedSlot = -1;
         private static string CharacterId = "";
         private static string CharacterName = "Player";
+        private static string RemoteHeroId = "";
+        private static string RemoteClanId = "";
+        private static string RemotePartyId = "";
+
+        public static string HostHeroId
+        {
+            get { lock (Sync) { return RemoteHeroId; } }
+        }
+
+        public static string HostClanId
+        {
+            get { lock (Sync) { return RemoteClanId; } }
+        }
+
+        public static string HostPartyId
+        {
+            get { lock (Sync) { return RemotePartyId; } }
+        }
+
+        public static void SetRemoteEntities(
+            string heroId,
+            string clanId,
+            string partyId)
+        {
+            lock (Sync)
+            {
+                RemoteHeroId = heroId ?? "";
+                RemoteClanId = clanId ?? "";
+                RemotePartyId = partyId ?? "";
+            }
+        }
 
         public static bool HasSlot
         {
@@ -9823,6 +9887,106 @@ namespace MultiplayerCampaignRebuildLayer
 
     internal static class MpcNetworkRuntime
     {
+        private sealed class PendingJoin
+        {
+            public HostClientConnection Connection;
+            public string ClientId;
+            public string DisplayName;
+        }
+
+        private static readonly ConcurrentQueue<PendingJoin> PendingJoins =
+            new ConcurrentQueue<PendingJoin>();
+
+        public static void EnqueueJoin(
+            HostClientConnection connection,
+            string clientId,
+            string displayName)
+        {
+            if (connection == null || string.IsNullOrWhiteSpace(clientId))
+                return;
+
+            PendingJoins.Enqueue(new PendingJoin
+            {
+                Connection = connection,
+                ClientId = clientId,
+                DisplayName = NetworkUtilities.SafeName(displayName)
+            });
+        }
+
+        private static void ProcessPendingJoins()
+        {
+            int processed = 0;
+            while (processed < 2 && PendingJoins.TryDequeue(out PendingJoin request))
+            {
+                processed++;
+
+                if (request == null || request.Connection == null ||
+                    !request.Connection.IsConnected)
+                    continue;
+
+                MultiplayerCampaignHost host =
+                    MultiplayerCampaignSubModule.GetHost();
+
+                if (host == null || !host.IsRunning || Campaign.Current == null)
+                {
+                    request.Connection.SendError("The host campaign is not ready.");
+                    request.Connection.Close();
+                    continue;
+                }
+
+                RemoteCampaignPlayerRecord record;
+                string error;
+
+                if (!MpcHostPlayerEntityFactory.TryCreateOrRestore(
+                    request.ClientId,
+                    request.DisplayName,
+                    out record,
+                    out error))
+                {
+                    request.Connection.SendError(
+                        "Could not create the joining player's campaign character: " + error
+                    );
+                    request.Connection.Close();
+                    continue;
+                }
+
+                request.Connection.PlayerName = request.DisplayName;
+                request.Connection.Ready = false;
+
+                HostConnectionEvents.Connected(request.Connection);
+
+                request.Connection.Send(
+                    new NetworkMessageData(
+                        NetworkPacketType.Welcome,
+                        SessionHandshake.BuildWelcome(
+                            request.ClientId,
+                            "Connected. Preparing the host campaign...",
+                            record.HeroId,
+                            record.ClanId,
+                            record.PartyId
+                        )
+                    )
+                );
+
+                MpcHostCampaignSaveTransfer.Begin(
+                    request.Connection,
+                    errorMessage =>
+                    {
+                        try
+                        {
+                            request.Connection.SendError(
+                                "The host campaign could not be transferred: " + errorMessage
+                            );
+                            request.Connection.Close();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                );
+            }
+        }
+
         private static float ClientTimer;
         private static float HostTimer;
         private static long Revision;
@@ -9837,6 +10001,10 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 if (Campaign.Current == null)
                     return;
+
+                ProcessPendingJoins();
+                MpcHostCampaignSaveTransfer.Tick(dt);
+                MpcClientCampaignTransfer.Tick(dt);
 
                 CharacterSlotStore.EnsureLoaded();
 
@@ -10321,66 +10489,24 @@ internal static class MpcHandshakeProtocolFix
 
                     playerIdSetter.Invoke(
                         __instance,
-                        new object[]
-                        {
-                            Guid.NewGuid().ToString("N")
-                        }
+                        new object[] { playerId }
                     );
                 }
                 catch (Exception ex)
                 {
                     __instance.SendError(
-                        "Handshake initialization failed: " +
-                        ex.Message
+                        "Handshake initialization failed: " + ex.Message
                     );
-
                     return false;
                 }
 
                 __instance.PlayerName = NetworkUtilities.SafeName(playerName);
                 __instance.Ready = false;
 
-                __instance.Send(
-                    new NetworkMessageData(
-                        NetworkPacketType.Welcome,
-                        SessionHandshake.BuildWelcome(
-                            __instance.PlayerId,
-                            "Connected as " + __instance.PlayerName
-                        )
-                    )
-                );
-
-                try
-                {
-                    HostConnectionEvents.Connected(__instance);
-                }
-                catch
-                {
-                }
-
-                HostConsole.WriteLine(
-                    "[MultiplayerCampaign] Player connected: " +
+                MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.EnqueueJoin(
+                    __instance,
+                    playerId,
                     __instance.PlayerName
-                );
-
-                /*
-                 * Client already loaded the same MCC save locally.
-                 * Do not transfer the save/world over TCP.
-                 */
-                __instance.Send(
-                    new NetworkMessageData(
-                        NetworkPacketType.WorldJoinAck,
-                        NetworkProtocol.CreatePayload(
-                            writer =>
-                            {
-                                writer.Write(
-                                    "SESSION " +
-                                    MultiplayerSessionId.Get() +
-                                    " ACTIVE"
-                                );
-                            }
-                        )
-                    )
                 );
 
                 return false;
