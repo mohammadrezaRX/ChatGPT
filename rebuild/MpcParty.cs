@@ -756,6 +756,19 @@ namespace MultiplayerCampaignRebuildLayer
 
                 clan = Clan.CreateClan(clanId);
                 string cleanName = NetworkUtilities.SafeName(displayName);
+                string hostName = Hero.MainHero != null && Hero.MainHero.Name != null
+                    ? Hero.MainHero.Name.ToString()
+                    : "";
+
+                if (!string.IsNullOrWhiteSpace(hostName) &&
+                    string.Equals(cleanName, hostName, StringComparison.OrdinalIgnoreCase))
+                {
+                    const string guestSuffix = " (Guest)";
+                    int maxBaseLength = 32 - guestSuffix.Length;
+                    if (cleanName.Length > maxBaseLength)
+                        cleanName = cleanName.Substring(0, maxBaseLength);
+                    cleanName += guestSuffix;
+                }
                 TextObject clanName = new TextObject(cleanName + "'s Clan");
                 clan.ChangeClanName(clanName, clanName);
                 clan.Culture = culture;
@@ -929,29 +942,71 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static Settlement FindHome(CultureObject culture)
         {
-            Settlement fallback = null;
-            foreach (Settlement settlement in Settlement.All)
+            try
             {
-                if (settlement == null || !settlement.IsTown)
-                    continue;
+                MobileParty hostParty = MobileParty.MainParty;
+                if (hostParty != null && hostParty.CurrentSettlement != null)
+                    return hostParty.CurrentSettlement;
 
-                if (fallback == null)
-                    fallback = settlement;
+                bool hasOrigin = hostParty != null;
+                Vec2 origin = hasOrigin
+                    ? hostParty.Position.ToVec2()
+                    : new Vec2(0f, 0f);
 
-                if (settlement.Culture == culture)
-                    return settlement;
+                Settlement nearestCultureTown = null;
+                Settlement nearestTown = null;
+                Settlement fallback = null;
+                float nearestCultureDistance = float.MaxValue;
+                float nearestDistance = float.MaxValue;
+
+                foreach (Settlement settlement in Settlement.All)
+                {
+                    if (settlement == null || !settlement.IsTown)
+                        continue;
+
+                    if (fallback == null)
+                        fallback = settlement;
+
+                    Vec2 candidate = settlement.Position.ToVec2();
+                    Vec2 delta = candidate - origin;
+                    float distance = hasOrigin ? delta.LengthSquared : 0f;
+
+                    if (distance < nearestDistance)
+                    {
+                        nearestDistance = distance;
+                        nearestTown = settlement;
+                    }
+
+                    if (settlement.Culture == culture &&
+                        distance < nearestCultureDistance)
+                    {
+                        nearestCultureDistance = distance;
+                        nearestCultureTown = settlement;
+                    }
+
+                    if (!hasOrigin && settlement.Culture == culture)
+                        return settlement;
+                }
+
+                return nearestCultureTown ?? nearestTown ?? fallback;
             }
-
-            if (fallback != null)
-                return fallback;
-
-            foreach (Settlement settlement in Settlement.All)
+            catch
             {
-                if (settlement != null)
-                    return settlement;
-            }
+                foreach (Settlement settlement in Settlement.All)
+                {
+                    if (settlement != null && settlement.IsTown &&
+                        settlement.Culture == culture)
+                        return settlement;
+                }
 
-            return null;
+                foreach (Settlement settlement in Settlement.All)
+                {
+                    if (settlement != null && settlement.IsTown)
+                        return settlement;
+                }
+
+                return null;
+            }
         }
 
         private static CharacterObject FindLordTemplate(CultureObject culture, bool female)

@@ -84,158 +84,7 @@ using TaleWorlds.ScreenSystem;
  * ============================================================
  */
 
-public static class WorldPartySynchronizer
-{
-    private sealed class WorldSnapshot
-    {
-        public string PartyId;
 
-        public float X;
-
-        public float Y;
-
-        public int Size;
-
-        public string Name;
-    }
-
-    private static readonly ConcurrentQueue<
-        WorldSnapshot>
-        Pending =
-            new ConcurrentQueue<
-                WorldSnapshot>();
-
-    public static void EnqueueSnapshot(
-        byte[] payload)
-    {
-        if (
-            payload == null ||
-            payload.Length == 0)
-        {
-            return;
-        }
-
-        try
-        {
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                System.IO.BinaryReader reader =
-                    new System.IO.BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
-            {
-                string partyId =
-                    reader.ReadString();
-
-                float x =
-                    reader.ReadSingle();
-
-                float y =
-                    reader.ReadSingle();
-
-                int size =
-                    reader.ReadInt32();
-
-                string name =
-                    reader.ReadString();
-
-                if (
-                    string.IsNullOrWhiteSpace(
-                        partyId))
-                {
-                    return;
-                }
-
-                if (
-                    float.IsNaN(x) ||
-                    float.IsInfinity(x) ||
-                    float.IsNaN(y) ||
-                    float.IsInfinity(y))
-                {
-                    return;
-                }
-
-                Pending.Enqueue(
-                    new WorldSnapshot
-                    {
-                        PartyId =
-                            partyId,
-
-                        X =
-                            x,
-
-                        Y =
-                            y,
-
-                        Size =
-                            Math.Max(
-                                1,
-                                Math.Min(
-                                    10000,
-                                    size
-                                )
-                            ),
-
-                        Name =
-                            name
-                    }
-                );
-            }
-        }
-        catch
-        {
-        }
-    }
-
-    public static void ApplyPending(
-        float dt)
-    {
-        /*
-         * Do not modify Campaign parties here.
-         *
-         * This queue is intentionally retained so the
-         * existing world synchronization protocol remains
-         * compatible while Remote Player representation is
-         * kept separate from Campaign MobileParty state.
-         */
-
-        int processed = 0;
-
-        while (
-            processed < 64 &&
-            Pending.TryDequeue(
-                out WorldSnapshot snapshot))
-        {
-            processed++;
-
-            if (snapshot == null)
-            {
-                continue;
-            }
-
-            /*
-             * World NPC synchronization is deliberately
-             * conservative in this stable build.
-             *
-             * Remote players are handled by
-             * RemotePlayerManager.
-             */
-        }
-    }
-
-    public static void Clear()
-    {
-        while (
-            Pending.TryDequeue(
-                out _))
-        {
-        }
-    }
-}
 
 
 
@@ -371,6 +220,7 @@ public static class MultiplayerWorldTransfer
     private static bool _complete;
 
     private static byte[] _worldData;
+    private static string _receivingSessionId = "";
 
     public static bool IsReceiving
     {
@@ -401,80 +251,58 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void HandleWorldBegin(
-        byte[] payload)
+    public static void HandleWorldBegin(byte[] payload)
     {
-        if (
-            payload == null ||
-            payload.Length == 0)
-        {
+        if (payload == null || payload.Length == 0)
             return;
-        }
 
+        long length;
+        string sessionId;
         try
         {
-            long length;
-
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                System.IO.BinaryReader reader =
-                    new System.IO.BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
+            using (MemoryStream stream = new MemoryStream(payload))
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
             {
-                length =
-                    reader.ReadInt64();
+                length = reader.ReadInt64();
+                sessionId = stream.Position < stream.Length ? reader.ReadString() : "";
+                if (stream.Position != stream.Length)
+                    throw new InvalidDataException("Unexpected world-begin payload data.");
             }
-
-            if (
-                length <= 0 ||
-                length >
-                NetworkProtocol.MaxPacketSize *
-                128L)
-            {
-                HostConsole.WriteLine(
-                    "[!] Invalid world size."
-                );
-
-                return;
-            }
-
-            lock (Sync)
-            {
-                _receiveStream =
-                    new MemoryStream();
-
-                _expectedLength =
-                    length;
-
-                _receivedLength =
-                    0;
-
-                _receiving =
-                    true;
-
-                _complete =
-                    false;
-
-                _worldData =
-                    null;
-            }
-
-            HostConsole.WriteLine(
-                "[*] Receiving campaign world..."
-            );
         }
         catch (Exception ex)
         {
-            HostConsole.WriteLine(
-                "[!] World begin error: " +
-                ex.Message
-            );
+            HostConsole.WriteLine("[!] Invalid world-begin packet: " + ex.Message);
+            Clear();
+            return;
         }
+
+        string activeSessionId = MultiplayerSessionId.Get();
+        if (!WorldTransferValidator.IsValidLength(length) ||
+            string.IsNullOrWhiteSpace(sessionId) ||
+            !string.Equals(sessionId, activeSessionId, StringComparison.Ordinal))
+        {
+            HostConsole.WriteLine("[!] Rejected campaign transfer for an invalid or different world session.");
+            Clear();
+            return;
+        }
+
+        lock (Sync)
+        {
+            if (_receiveStream != null)
+                _receiveStream.Dispose();
+
+            _receiveStream = new MemoryStream();
+            _expectedLength = length;
+            _receivedLength = 0;
+            _receiving = true;
+            _complete = false;
+            _worldData = null;
+            _receivingSessionId = sessionId;
+        }
+
+        MultiplayerWorldSyncState.Begin(length);
+        WorldSynchronizationController.SetClientWorldReady(false);
+        HostConsole.WriteLine("[*] Receiving authoritative host campaign (" + length + " bytes)...");
     }
 
 
@@ -484,57 +312,45 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void HandleWorldChunk(
-        byte[] payload)
+    public static void HandleWorldChunk(byte[] payload)
     {
-        if (
-            payload == null ||
-            payload.Length == 0)
+        if (payload == null || payload.Length == 0)
+            return;
+
+        bool overflow = false;
+        lock (Sync)
         {
+            if (!_receiving || _receiveStream == null)
+                return;
+
+            long nextLength = _receivedLength + payload.Length;
+            if (nextLength > _expectedLength)
+            {
+                overflow = true;
+                _receiveStream.Dispose();
+                _receiveStream = null;
+                _receiving = false;
+                _complete = false;
+                _worldData = null;
+                _expectedLength = 0;
+                _receivedLength = 0;
+                _receivingSessionId = "";
+            }
+            else
+            {
+                _receiveStream.Write(payload, 0, payload.Length);
+                _receivedLength = nextLength;
+            }
+        }
+
+        if (overflow)
+        {
+            MultiplayerWorldSyncState.Reset();
+            HostConsole.WriteLine("[!] Campaign transfer exceeded its declared size.");
             return;
         }
 
-        lock (Sync)
-        {
-            if (
-                !_receiving ||
-                _receiveStream == null)
-            {
-                return;
-            }
-
-            long nextLength =
-                _receivedLength +
-                payload.Length;
-
-            if (
-                nextLength >
-                _expectedLength)
-            {
-                _receiving =
-                    false;
-
-                _receiveStream.Dispose();
-
-                _receiveStream =
-                    null;
-
-                HostConsole.WriteLine(
-                    "[!] World transfer overflow."
-                );
-
-                return;
-            }
-
-            _receiveStream.Write(
-                payload,
-                0,
-                payload.Length
-            );
-
-            _receivedLength =
-                nextLength;
-        }
+        MultiplayerWorldSyncState.Add(payload.Length);
     }
 
 
@@ -544,56 +360,79 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void HandleWorldComplete(
-        byte[] payload)
+    public static void HandleWorldComplete(byte[] payload)
     {
-        lock (Sync)
+        string completedSessionId;
+        long completedUtcTicks;
+        try
         {
-            if (
-                !_receiving ||
-                _receiveStream == null)
+            using (MemoryStream stream = new MemoryStream(payload ?? Array.Empty<byte>()))
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
             {
-                return;
+                completedSessionId = reader.ReadString();
+                completedUtcTicks = reader.ReadInt64();
+                if (stream.Position != stream.Length)
+                    throw new InvalidDataException("Unexpected world-complete payload data.");
             }
-
-            if (
-                _receivedLength !=
-                _expectedLength)
-            {
-                HostConsole.WriteLine(
-                    "[!] World transfer incomplete."
-                );
-
-                _receiveStream.Dispose();
-
-                _receiveStream =
-                    null;
-
-                _receiving =
-                    false;
-
-                return;
-            }
-
-            _worldData =
-                _receiveStream
-                    .ToArray();
-
-            _receiveStream.Dispose();
-
-            _receiveStream =
-                null;
-
-            _receiving =
-                false;
-
-            _complete =
-                true;
+        }
+        catch (Exception ex)
+        {
+            Clear();
+            HostConsole.WriteLine("[!] Invalid campaign-complete packet: " + ex.Message);
+            return;
         }
 
-        HostConsole.WriteLine(
-            "[*] Campaign world received."
-        );
+        string activeSessionId = MultiplayerSessionId.Get();
+        string failure = null;
+        lock (Sync)
+        {
+            if (!_receiving || _receiveStream == null)
+                return;
+
+            if (string.IsNullOrWhiteSpace(completedSessionId) ||
+                completedUtcTicks <= 0 ||
+                !string.Equals(completedSessionId, activeSessionId, StringComparison.Ordinal) ||
+                !string.Equals(completedSessionId, _receivingSessionId, StringComparison.Ordinal))
+            {
+                failure = "The completed campaign belongs to a different world session.";
+            }
+            else if (_receivedLength != _expectedLength)
+            {
+                failure = "Campaign transfer was incomplete (" + _receivedLength + "/" + _expectedLength + " bytes).";
+            }
+
+            if (failure != null)
+            {
+                _receiveStream.Dispose();
+                _receiveStream = null;
+                _receiving = false;
+                _complete = false;
+                _worldData = null;
+                _expectedLength = 0;
+                _receivedLength = 0;
+                _receivingSessionId = "";
+            }
+            else
+            {
+                _worldData = _receiveStream.ToArray();
+                _receiveStream.Dispose();
+                _receiveStream = null;
+                _receiving = false;
+                _complete = true;
+                _receivingSessionId = "";
+            }
+        }
+
+        if (failure != null)
+        {
+            MultiplayerWorldSyncState.Reset();
+            HostConsole.WriteLine("[!] " + failure);
+            return;
+        }
+
+        MultiplayerWorldSyncState.Complete();
+        WorldSynchronizationController.SetClientWorldReady(true);
+        HostConsole.WriteLine("[+] Authoritative host campaign received and verified for this session.");
     }
 
 
@@ -670,33 +509,20 @@ public static class MultiplayerWorldTransfer
         {
             if (_receiveStream != null)
             {
-                try
-                {
-                    _receiveStream.Dispose();
-                }
-                catch
-                {
-                }
+                try { _receiveStream.Dispose(); } catch { }
             }
 
-            _receiveStream =
-                null;
-
-            _worldData =
-                null;
-
-            _expectedLength =
-                0;
-
-            _receivedLength =
-                0;
-
-            _receiving =
-                false;
-
-            _complete =
-                false;
+            _receiveStream = null;
+            _worldData = null;
+            _expectedLength = 0;
+            _receivedLength = 0;
+            _receiving = false;
+            _complete = false;
+            _receivingSessionId = "";
         }
+
+        MultiplayerWorldSyncState.Reset();
+        WorldSynchronizationController.Reset();
     }
 }
 
@@ -731,58 +557,7 @@ public static class MultiplayerWorldTransfer
  * ============================================================
  */
 
-internal static class ExistingWorldTransferProvider
-{
-    private static readonly object Sync =
-        new object();
 
-    private static byte[] _worldData;
-
-    public static void SetWorldData(
-        byte[] data)
-    {
-        lock (Sync)
-        {
-            if (
-                data == null ||
-                data.Length == 0)
-            {
-                _worldData =
-                    null;
-
-                return;
-            }
-
-            _worldData =
-                (byte[])data.Clone();
-        }
-    }
-
-    public static byte[] TryGetWorldData()
-    {
-        lock (Sync)
-        {
-            if (
-                _worldData == null ||
-                _worldData.Length == 0)
-            {
-                return null;
-            }
-
-            return
-                (byte[])_worldData.Clone();
-        }
-    }
-
-    public static void Clear()
-    {
-        lock (Sync)
-        {
-            _worldData =
-                null;
-        }
-    }
-}
 
 
 
@@ -1181,200 +956,7 @@ internal static class WorldTransferValidator
 // WORLD TRANSFER RECEIVER
 // ============================================================
 
-internal sealed class WorldTransferReceiver
-{
-    private readonly object _sync =
-        new object();
 
-    private MemoryStream _stream;
-
-    private long _expected;
-
-    private long _received;
-
-    private bool _active;
-
-    private bool _completed;
-
-    public bool Active
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _active;
-            }
-        }
-    }
-
-    public bool Completed
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _completed;
-            }
-        }
-    }
-
-    public void Begin(
-        long expected)
-    {
-        if (
-            !WorldTransferValidator
-                .IsValidLength(
-                    expected))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(expected)
-            );
-        }
-
-        lock (_sync)
-        {
-            _stream?.Dispose();
-
-            _stream =
-                new MemoryStream();
-
-            _expected =
-                expected;
-
-            _received =
-                0;
-
-            _active =
-                true;
-
-            _completed =
-                false;
-        }
-    }
-
-    public bool AddChunk(
-        byte[] chunk)
-    {
-        if (
-            !WorldTransferValidator
-                .IsValidChunk(
-                    chunk))
-        {
-            return false;
-        }
-
-        lock (_sync)
-        {
-            if (
-                !_active ||
-                _stream == null)
-            {
-                return false;
-            }
-
-            if (
-                _received +
-                chunk.Length >
-                _expected)
-            {
-                ResetLocked();
-
-                return false;
-            }
-
-            _stream.Write(
-                chunk,
-                0,
-                chunk.Length
-            );
-
-            _received +=
-                chunk.Length;
-
-            return true;
-        }
-    }
-
-    public bool Complete()
-    {
-        lock (_sync)
-        {
-            if (
-                !_active ||
-                _stream == null)
-            {
-                return false;
-            }
-
-            if (
-                !WorldTransferValidator
-                    .IsComplete(
-                        _received,
-                        _expected))
-            {
-                return false;
-            }
-
-            _active =
-                false;
-
-            _completed =
-                true;
-
-            return true;
-        }
-    }
-
-    public byte[] GetData()
-    {
-        lock (_sync)
-        {
-            if (
-                !_completed ||
-                _stream == null)
-            {
-                return null;
-            }
-
-            return
-                _stream.ToArray();
-        }
-    }
-
-    public void Reset()
-    {
-        lock (_sync)
-        {
-            ResetLocked();
-        }
-    }
-
-    private void ResetLocked()
-    {
-        try
-        {
-            _stream?.Dispose();
-        }
-        catch
-        {
-        }
-
-        _stream =
-            null;
-
-        _expected =
-            0;
-
-        _received =
-            0;
-
-        _active =
-            false;
-
-        _completed =
-            false;
-    }
-}
 
 
 
@@ -1400,152 +982,7 @@ internal sealed class WorldTransferReceiver
 // WORLD TRANSFER SERVICE
 // ============================================================
 
-public static class WorldTransferService
-{
-    private static readonly WorldTransferReceiver
-        Receiver =
-            new WorldTransferReceiver();
 
-    public static void ReceiveBegin(
-        byte[] payload)
-    {
-        if (
-            payload == null ||
-            payload.Length == 0)
-        {
-            return;
-        }
-
-        try
-        {
-            long length;
-
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                BinaryReader reader =
-                    new BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
-            {
-                length =
-                    reader.ReadInt64();
-
-                /*
-                 * Session ID is optional for compatibility
-                 * with older packets.
-                 */
-
-                if (
-                    stream.Position <
-                    stream.Length)
-                {
-                    reader.ReadString();
-                }
-            }
-
-            if (
-                !WorldTransferValidator
-                    .IsValidLength(
-                        length))
-            {
-                HostConsole.WriteLine(
-                    "[!] Invalid world transfer size."
-                );
-
-                return;
-            }
-
-            Receiver.Begin(
-                length
-            );
-
-            MultiplayerWorldSyncState
-                .Begin(
-                    length
-                );
-
-            WorldSynchronizationController
-                .SetClientWorldReady(
-                    false
-                );
-        }
-        catch (Exception ex)
-        {
-            HostConsole.WriteLine(
-                "[!] World begin error: " +
-                ex.Message
-            );
-        }
-    }
-
-    public static void ReceiveChunk(
-        byte[] payload)
-    {
-        if (
-            !WorldTransferValidator
-                .IsValidChunk(
-                    payload))
-        {
-            return;
-        }
-
-        if (
-            Receiver.AddChunk(
-                payload))
-        {
-            MultiplayerWorldSyncState
-                .Add(
-                    payload.Length
-                );
-        }
-    }
-
-    public static void ReceiveComplete(
-        byte[] payload)
-    {
-        if (!Receiver.Complete())
-        {
-            HostConsole.WriteLine(
-                "[!] World transfer was incomplete."
-            );
-
-            return;
-        }
-
-        MultiplayerWorldSyncState
-            .Complete();
-
-        WorldSynchronizationController
-            .SetClientWorldReady(
-                true
-            );
-
-        HostConsole.WriteLine(
-            "[*] World synchronization completed."
-        );
-    }
-
-    public static byte[] GetWorldData()
-    {
-        return
-            Receiver.GetData();
-    }
-
-    public static void Reset()
-    {
-        Receiver.Reset();
-
-        MultiplayerWorldSyncState
-            .Reset();
-
-        WorldSynchronizationController
-            .Reset();
-    }
-}
 
 
 
@@ -1631,133 +1068,9 @@ internal static class WorldTransferHostService
         }
     }
 
-    public static async Task Send(
-        HostClientConnection client)
-    {
-        if (client == null)
-        {
-            return;
-        }
+    
 
-        byte[] world =
-            ExistingWorldTransferProvider
-                .TryGetWorldData();
-
-        if (
-            world == null ||
-            world.Length == 0)
-        {
-            world =
-                BuildCurrentWorldSnapshot();
-        }
-
-        if (
-            world == null ||
-            world.Length == 0)
-        {
-            client.SendError(
-                "World data unavailable."
-            );
-
-            return;
-        }
-
-        byte[] begin =
-            WorldTransferPacketBuilder
-                .BuildBegin(
-                    world.Length
-                );
-
-        client.Send(
-            new NetworkMessageData(
-                NetworkPacketType.WorldBegin,
-                begin
-            )
-        );
-
-        int offset =
-            0;
-
-        while (
-            offset <
-            world.Length)
-        {
-            int count =
-                Math.Min(
-                    ChunkSize,
-                    world.Length -
-                    offset
-                );
-
-            byte[] chunk =
-                new byte[count];
-
-            Buffer.BlockCopy(
-                world,
-                offset,
-                chunk,
-                0,
-                count
-            );
-
-            byte[] packet =
-                WorldTransferPacketBuilder
-                    .BuildChunk(
-                        chunk
-                    );
-
-            if (packet == null)
-            {
-                break;
-            }
-
-            client.Send(
-                new NetworkMessageData(
-                    NetworkPacketType.WorldChunk,
-                    packet
-                )
-            );
-
-            offset +=
-                count;
-
-            await Task.Yield();
-        }
-
-        client.Send(
-            new NetworkMessageData(
-                NetworkPacketType.WorldComplete,
-                WorldTransferPacketBuilder
-                    .BuildComplete()
-            )
-        );
-    }
-
-    private static byte[]
-        BuildCurrentWorldSnapshot()
-    {
-        /*
-         * The actual project's existing world-transfer
-         * provider should fill this data when available.
-         */
-
-        byte[] data =
-            ExistingWorldTransferProvider
-                .TryGetWorldData();
-
-        if (
-            data != null &&
-            data.Length > 0)
-        {
-            return data;
-        }
-
-        /*
-         * Never substitute a marker string for a real Campaign save.
-         * A client must only receive a complete, loadable save file.
-         */
-        return null;
-    }
+    
 }
 
 
@@ -2140,158 +1453,27 @@ namespace MultiplayerCampaignRebuildLayer
 // ============================================================
 
 // --- MpcWorldTransferGuard.cs ---
-internal static class MpcWorldTransferGuardState
-    {
-        private static readonly object Sync = new object();
-        private static readonly HashSet<HostClientConnection> Sent = new HashSet<HostClientConnection>();
 
-        public static bool AllowInitial(HostClientConnection connection)
-        {
-            if (connection == null)
-                return false;
-
-            lock (Sync)
-            {
-                if (Sent.Contains(connection))
-                    return false;
-
-                Sent.Add(connection);
-                return true;
-            }
-        }
-
-        public static void Remove(HostClientConnection connection)
-        {
-            if (connection == null)
-                return;
-
-            lock (Sync)
-            {
-                Sent.Remove(connection);
-            }
-        }
-    }
 
     [HarmonyPatch(typeof(HostClientConnection), "SendWorldSafelyAsync")]
-    internal static class MpcWorldTransferDuplicatePatch
-    {
-        private static bool Prefix(HostClientConnection __instance, ref Task __result)
-        {
-            if (MpcWorldTransferGuardState.AllowInitial(__instance))
-                return true;
-
-            __result = Task.CompletedTask;
-            return false;
-        }
-    }
+    
 
     [HarmonyPatch(typeof(HostClientConnection), "Close")]
-    internal static class MpcWorldTransferConnectionCleanupPatch
-    {
-        private static void Postfix(HostClientConnection __instance)
-        {
-            MpcWorldTransferGuardState.Remove(__instance);
-        }
-    }
+    
 
 
 // --- MpcWorldTransferBridge.cs ---
-internal static class MpcWorldTransferBridge
-{
-    [HarmonyPatch(typeof(MultiplayerWorldTransfer), "HandleWorldBegin")]
-    private static class BeginPatch
-    {
-        private static void Prefix()
-        {
-            MultiplayerConnectionStatus.Set(
-                MultiplayerConnectionState
-                    .SynchronizingWorld
-            );
-        }
-    }
 
-    [HarmonyPatch(typeof(MultiplayerWorldTransfer), "HandleWorldComplete")]
-    private static class CompletePatch
-    {
-        private static void Postfix()
-        {
-            MultiplayerConnectionStatus.Set(
-                MultiplayerConnectionState
-                    .Ready
-            );
-        }
-    }
-}
 
 
 // --- MpcWorldTransferRuntimeFix.cs ---
-internal static class MpcWorldTransferRuntimeFix
-    {
-        private static readonly object Sync = new object();
-        private static readonly HashSet<HostClientConnection> WorldSent =
-            new HashSet<HostClientConnection>();
 
-        public static bool ShouldSendWorld(HostClientConnection client)
-        {
-            if (client == null)
-                return false;
-
-            lock (Sync)
-            {
-                if (WorldSent.Contains(client))
-                    return false;
-
-                WorldSent.Add(client);
-                return true;
-            }
-        }
-
-        public static void ForgetClient(HostClientConnection client)
-        {
-            if (client == null)
-                return;
-
-            lock (Sync)
-            {
-                WorldSent.Remove(client);
-            }
-        }
-    }
 
     [HarmonyPatch(typeof(WorldTransferHostService), "Send")]
-    internal static class MpcWorldTransferHostOncePatch
-    {
-        private static bool Prefix(HostClientConnection client)
-        {
-            if (MpcWorldTransferRuntimeFix.ShouldSendWorld(client))
-                return true;
-
-            try
-            {
-                HostConsole.WriteLine("[*] Duplicate world transfer suppressed for this client.");
-            }
-            catch
-            {
-            }
-
-            return false;
-        }
-    }
+    
 
     [HarmonyPatch(typeof(HostClientConnection), "Close")]
-    internal static class MpcWorldTransferClientClosePatch
-    {
-        private static void Prefix(HostClientConnection __instance)
-        {
-            try
-            {
-                MpcWorldTransferRuntimeFix.ForgetClient(__instance);
-            }
-            catch
-            {
-            }
-        }
-    }
+    
 
 }
 
@@ -2356,15 +1538,14 @@ namespace MultiplayerCampaignRebuildLayer
 
                 Directory.CreateDirectory(directory);
 
-                try
+                if (File.Exists(SavePath))
                 {
+                    File.Delete(SavePath);
                     if (File.Exists(SavePath))
-                        File.Delete(SavePath);
-                }
-                catch
-                {
+                        throw new IOException("The previous host transfer save could not be removed.");
                 }
 
+                _startedUtc = DateTime.UtcNow;
                 CampaignEventDispatcher.Instance.OnBeforeSave();
 
                 MBSaveLoad.SaveAsCurrentGame(
@@ -2755,6 +1936,27 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
             }
 
+            string hostPartyId = MpcSession.RemoteHostPartyId;
+            MobileParty hostParty = null;
+            if (!string.IsNullOrWhiteSpace(hostPartyId))
+            {
+                foreach (MobileParty candidate in MobileParty.All)
+                {
+                    if (candidate != null &&
+                        string.Equals(candidate.StringId, hostPartyId, StringComparison.Ordinal))
+                    {
+                        hostParty = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (hostParty == null || !hostParty.IsActive || hostParty == party)
+            {
+                Fail("The transferred campaign does not contain the host's distinct authoritative party. The local MCC save cannot be used as a substitute.");
+                return;
+            }
+
             try
             {
                 ChangePlayerCharacterAction.Apply(hero);
@@ -2769,6 +1971,9 @@ namespace MultiplayerCampaignRebuildLayer
 
                 if (Hero.MainHero != hero || MobileParty.MainParty != party)
                     throw new InvalidOperationException("Bannerlord did not switch to the joining player's campaign character.");
+
+                hostParty.IsVisible = true;
+                party.IsVisible = true;
 
                 /*
                  * The host owns the campaign simulation. Keep the guest
@@ -2791,6 +1996,12 @@ namespace MultiplayerCampaignRebuildLayer
 
                 MultiplayerNetworkClient.Instance.MarkWorldLoaded();
                 MultiplayerNetworkClient.Instance.SendPlayerReady();
+
+                HostConsole.WriteLine(
+                    "[+] Shared Campaign bound. HostParty=" + hostParty.StringId +
+                    ", GuestParty=" + party.StringId +
+                    ", CampaignTicks=" + MpcCampaignTimeAccess.GetTicks()
+                );
 
                 MultiplayerCampaignSubModule.EndTransferredWorldLoad();
 

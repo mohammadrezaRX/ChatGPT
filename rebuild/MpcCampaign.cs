@@ -3346,8 +3346,7 @@ internal static class MultiplayerCampaignClose
 
         try
         {
-            WorldTransferService
-                .Reset();
+            MultiplayerWorldTransfer.Clear();
         }
         catch
         {
@@ -3734,11 +3733,7 @@ namespace MultiplayerCampaign
     public sealed class MultiplayerCampaignBehavior
         : CampaignBehaviorBase
     {
-        private float _networkTimer;
-
-        private bool _playerReadySent;
-
-        private bool _worldInitialized;
+        private float _hostMaintenanceTimer;
 
         public override void RegisterEvents()
         {
@@ -3750,116 +3745,23 @@ namespace MultiplayerCampaign
                 );
         }
 
-        private void OnCampaignTick(
-            float dt)
+        private void OnCampaignTick(float dt)
         {
-            /*
-             * HOST
-             */
+            // This behavior only pumps network messages.
+            // MpcNetworkRuntime owns world synchronization and has one tick patch.
+            MultiplayerCampaignSubModule.StartHostIfReady();
 
-            MultiplayerCampaignSubModule
-                .StartHostIfReady();
+            MultiplayerNetworkClient client = MultiplayerNetworkClient.Instance;
+            if (client != null)
+                client.Update();
 
-            /*
-             * PROCESS NETWORK QUEUE
-             *
-             * Game Thread.
-             */
-
-            MultiplayerNetworkClient
-                .Instance
-                .Update();
-
-            /*
-             * CLIENT WORLD
-             */
-
-            if (
-                MultiplayerNetworkClient
-                    .Instance
-                    .IsWorldLoaded)
+            _hostMaintenanceTimer += Math.Max(0f, Math.Min(1f, dt));
+            if (_hostMaintenanceTimer >= 0.10f)
             {
-                _worldInitialized = true;
-            }
-
-            /*
-             * PLAYER READY
-             */
-
-            if (
-                _worldInitialized &&
-                !_playerReadySent &&
-                MobileParty.MainParty != null)
-            {
-                _playerReadySent = true;
-
-                HostConsole.WriteLine(
-                    "[*] Client Campaign is active."
-                );
-
-                MultiplayerNetworkClient
-                    .Instance
-                    .SendPlayerReady();
-            }
-
-            /*
-             * REMOTE PLAYERS
-             *
-             * All Hero/MobileParty changes happen here,
-             * on the Campaign/Game thread.
-             */
-
-            RemotePlayerManager.Update(dt);
-
-            /*
-             * NPC WORLD SYNCHRONIZATION
-             */
-
-            WorldPartySynchronizer
-                .ApplyPending(dt);
-
-            /*
-             * FIXED NETWORK RATE
-             *
-             * 10 updates/sec.
-             */
-
-            _networkTimer += dt;
-
-            if (_networkTimer < 0.10f)
-            {
-                return;
-            }
-
-            _networkTimer = 0f;
-
-            MultiplayerCampaignHost host =
-                MultiplayerCampaignSubModule
-                    .GetHost();
-
-            if (host != null)
-            {
-                host.Update();
-            }
-
-            MultiplayerNetworkClient client =
-                MultiplayerNetworkClient.Instance;
-
-            /*
-             * LOCAL PLAYER STATE
-             *
-             * Game Thread only.
-             */
-
-            if (
-                client.IsConnected &&
-                client.IsWorldLoaded &&
-                MobileParty.MainParty != null)
-            {
-                client.SendLocalPlayerState(
-                    MobileParty.MainParty.Position,
-                    CampaignWorld.GetMainPartySize()
-                );
+                _hostMaintenanceTimer = 0f;
+                MultiplayerCampaignHost host = MultiplayerCampaignSubModule.GetHost();
+                if (host != null)
+                    host.Update();
             }
         }
 

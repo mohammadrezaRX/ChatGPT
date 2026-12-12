@@ -619,13 +619,7 @@ namespace MultiplayerCampaignRebuildLayer
         }
 
         [HarmonyPatch(typeof(MultiplayerCampaignBehavior), "OnCampaignTick")]
-        private static class CampaignTickPatch
-        {
-            private static void Postfix(float dt)
-            {
-                MpcNetworkRuntime.Tick(dt);
-            }
-        }
+        
 
         [HarmonyPatch(typeof(MultiplayerCampaignSubModule), "OnGameEnd")]
         private static class GameEndPatch

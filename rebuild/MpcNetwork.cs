@@ -357,13 +357,6 @@ internal sealed class HostClientConnection
                 );
                 break;
 
-            case NetworkPacketType.PlayerSnapshot:
-                _host.OnPlayerSnapshot(
-                    this,
-                    payload
-                );
-                break;
-
             case NetworkPacketType.WorldPartySnapshot:
                 if (Ready)
                 {
@@ -481,23 +474,7 @@ internal sealed class HostClientConnection
      * ========================================================
      */
 
-    private async Task SendWorldSafelyAsync()
-    {
-        try
-        {
-            await _host
-                .SendWorldToClientAsync(
-                    this
-                );
-        }
-        catch (Exception ex)
-        {
-            SendError(
-                "World synchronization failed: " +
-                ex.Message
-            );
-        }
-    }
+    
 
 
     /*
@@ -506,27 +483,24 @@ internal sealed class HostClientConnection
      * ========================================================
      */
 
-    private void HandleReady(
-        byte[] payload)
+    private void HandleReady(byte[] payload)
     {
-        string name =
-            NetworkProtocol.ReadString(
-                payload
-            );
-
-        if (
-            !string.IsNullOrWhiteSpace(
-                name))
+        string playerId;
+        string playerName;
+        if (!PlayerReadyPacket.Read(payload, out playerId, out playerName) ||
+            !string.Equals(playerId, PlayerId, StringComparison.Ordinal))
         {
-            PlayerName =
-                SanitizeName(
-                    name
-                );
+            SendError("Invalid ready packet.");
+            return;
         }
 
-        _host.OnPlayerReady(
-            this
-        );
+        PlayerName = NetworkUtilities.SafeName(playerName);
+        Ready = true;
+        HostConnectionEvents.Ready(this);
+        Send(new NetworkMessageData(
+            NetworkPacketType.WorldJoinAck,
+            NetworkProtocol.CreatePayload(writer =>
+                writer.Write("World synchronization is active."))));
     }
 
 
@@ -3725,8 +3699,7 @@ internal static class ClientNetworkMessageRouter
 
             case NetworkPacketType.WorldBegin:
 
-                WorldTransferService
-                    .ReceiveBegin(
+                MultiplayerWorldTransfer.HandleWorldBegin(
                         message.Payload
                     );
 
@@ -3734,8 +3707,7 @@ internal static class ClientNetworkMessageRouter
 
             case NetworkPacketType.WorldChunk:
 
-                WorldTransferService
-                    .ReceiveChunk(
+                MultiplayerWorldTransfer.HandleWorldChunk(
                         message.Payload
                     );
 
@@ -3743,8 +3715,7 @@ internal static class ClientNetworkMessageRouter
 
             case NetworkPacketType.WorldComplete:
 
-                WorldTransferService
-                    .ReceiveComplete(
+                MultiplayerWorldTransfer.HandleWorldComplete(
                         message.Payload
                     );
 
@@ -4899,8 +4870,7 @@ internal static class FinalSessionReset
 
         try
         {
-            WorldTransferService
-                .Reset();
+            MultiplayerWorldTransfer.Clear();
         }
         catch
         {
@@ -5263,8 +5233,7 @@ internal static class NetworkPacketProcessor
 
             case NetworkPacketType.WorldBegin:
 
-                WorldTransferService
-                    .ReceiveBegin(
+                MultiplayerWorldTransfer.HandleWorldBegin(
                         message.Payload
                     );
 
@@ -5272,8 +5241,7 @@ internal static class NetworkPacketProcessor
 
             case NetworkPacketType.WorldChunk:
 
-                WorldTransferService
-                    .ReceiveChunk(
+                MultiplayerWorldTransfer.HandleWorldChunk(
                         message.Payload
                     );
 
@@ -5281,8 +5249,7 @@ internal static class NetworkPacketProcessor
 
             case NetworkPacketType.WorldComplete:
 
-                WorldTransferService
-                    .ReceiveComplete(
+                MultiplayerWorldTransfer.HandleWorldComplete(
                         message.Payload
                     );
 
@@ -5318,10 +5285,7 @@ internal static class NetworkPacketProcessor
 
             case NetworkPacketType.WorldPartySnapshot:
 
-                WorldPartySynchronizer
-                    .EnqueueSnapshot(
-                        message.Payload
-                    );
+                MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.ProcessNetworkPayload(message.Payload, true);
 
                 break;
 
@@ -6500,8 +6464,7 @@ internal static class FinalNetworkMessageRouter
 
                     case NetworkPacketType.WorldBegin:
 
-                        WorldTransferService
-                            .ReceiveBegin(
+                        MultiplayerWorldTransfer.HandleWorldBegin(
                                 message.Payload
                             );
 
@@ -6509,8 +6472,7 @@ internal static class FinalNetworkMessageRouter
 
                     case NetworkPacketType.WorldChunk:
 
-                        WorldTransferService
-                            .ReceiveChunk(
+                        MultiplayerWorldTransfer.HandleWorldChunk(
                                 message.Payload
                             );
 
@@ -6518,8 +6480,7 @@ internal static class FinalNetworkMessageRouter
 
                     case NetworkPacketType.WorldComplete:
 
-                        WorldTransferService
-                            .ReceiveComplete(
+                        MultiplayerWorldTransfer.HandleWorldComplete(
                                 message.Payload
                             );
 
@@ -7800,140 +7761,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    internal void OnPlayerSnapshot(
-        HostClientConnection sender,
-        byte[] payload)
-    {
-        if (
-            sender == null ||
-            payload == null ||
-            payload.Length == 0)
-        {
-            return;
-        }
-
-        if (
-            string.IsNullOrWhiteSpace(sender.PlayerId) ||
-            !sender.Ready)
-        {
-            return;
-        }
-
-        if (
-            payload.Length >
-            1024)
-        {
-            return;
-        }
-
-        try
-        {
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                BinaryReader reader =
-                    new BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
-            {
-                /*
-                 * The player ID comes from the host-assigned
-                 * connection identity.
-                 *
-                 * We deliberately DO NOT trust the network
-                 * supplied ID for ownership.
-                 */
-
-                string suppliedId =
-                    reader.ReadString();
-
-                string suppliedName =
-                    reader.ReadString();
-
-                float x =
-                    reader.ReadSingle();
-
-                float y =
-                    reader.ReadSingle();
-
-                int partySize =
-                    reader.ReadInt32();
-
-                if (
-                    float.IsNaN(x) ||
-                    float.IsInfinity(x) ||
-                    float.IsNaN(y) ||
-                    float.IsInfinity(y))
-                {
-                    return;
-                }
-
-                string playerId =
-                    sender.PlayerId;
-
-                string playerName =
-                    string.IsNullOrWhiteSpace(
-                        sender.PlayerName)
-                        ? suppliedName
-                        : sender.PlayerName;
-
-                playerName =
-                    SanitizeName(
-                        playerName
-                    );
-
-                partySize =
-                    Math.Max(
-                        1,
-                        Math.Min(
-                            10000,
-                            partySize
-                        )
-                    );
-
-                sender.LastX =
-                    x;
-
-                sender.LastY =
-                    y;
-
-                sender.LastPartySize =
-                    partySize;
-
-                sender.PlayerName =
-                    playerName;
-
-                /*
-                 * The host is also a local player in this session.
-                 * Feed the remote guest state into the host's own
-                 * game-thread queue, not only to the network clients.
-                 */
-                RemotePlayerManager.ReceiveSessionInternal(
-                    playerId,
-                    playerName,
-                    new CampaignVec2(
-                        new Vec2(x, y),
-                        true
-                    ),
-                    partySize
-                );
-
-                BroadcastSnapshot(
-                    sender
-                );
-            }
-        }
-        catch (Exception ex)
-        {
-            HostConsole.WriteLine(
-                "[!] Player state error: " +
-                ex.Message
-            );
-        }
-    }
+    
 
 
     /*
@@ -7942,71 +7770,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    private void BroadcastSnapshot(
-        HostClientConnection changedClient)
-    {
-        HostClientConnection[] clients =
-            GetClientsSnapshot();
-
-        /*
-         * First send the changed Client snapshot
-         * to the Host-side game state.
-         *
-         * The Host campaign itself is player one and
-         * therefore does not need to receive itself.
-         *
-         * Every connected Client receives the remote
-         * player state of every other participant.
-         */
-
-        if (changedClient != null)
-        {
-            byte[] remotePayload =
-                BuildClientSnapshot(
-                    changedClient
-                );
-
-            NetworkMessageData message =
-                new NetworkMessageData(
-                    NetworkPacketType.PlayerSnapshot,
-                    remotePayload
-                );
-
-            for (
-                int i = 0;
-                i < clients.Length;
-                i++)
-            {
-                HostClientConnection client =
-                    clients[i];
-
-                if (
-                    client == null ||
-                    client == changedClient)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    client.Send(
-                        message
-                    );
-                }
-                catch
-                {
-                }
-            }
-        }
-
-        /*
-         * Also send the Host's own Campaign position to Client.
-         */
-
-        SendHostSnapshotToClients(
-            clients
-        );
-    }
+    
 
 
     /*
@@ -8015,84 +7779,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    private void SendHostSnapshotToClients(
-        HostClientConnection[] clients)
-    {
-        if (
-            Campaign.Current == null ||
-            MobileParty.MainParty == null)
-        {
-            return;
-        }
-
-        CampaignVec2 position =
-            MobileParty.MainParty.Position;
-
-        int size =
-            CampaignWorld.GetMainPartySize();
-
-        byte[] payload =
-            NetworkProtocol.CreatePayload(
-                writer =>
-                {
-                    /*
-                     * Host has a stable local network ID.
-                     */
-
-                    writer.Write(
-                        LocalPlayerState
-                            .GetNetworkId()
-                    );
-
-                    writer.Write(
-                        LocalPlayerState
-                            .GetDisplayName()
-                    );
-
-                    writer.Write(
-                        position.X
-                    );
-
-                    writer.Write(
-                        position.Y
-                    );
-
-                    writer.Write(
-                        size
-                    );
-                }
-            );
-
-        NetworkMessageData message =
-            new NetworkMessageData(
-                NetworkPacketType.PlayerSnapshot,
-                payload
-            );
-
-        for (
-            int i = 0;
-            i < clients.Length;
-            i++)
-        {
-            HostClientConnection client =
-                clients[i];
-
-            if (client == null)
-            {
-                continue;
-            }
-
-            try
-            {
-                client.Send(
-                    message
-                );
-            }
-            catch
-            {
-            }
-        }
-    }
+    
 
 
     /*
@@ -8101,38 +7788,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    private static byte[] BuildClientSnapshot(
-        HostClientConnection client)
-    {
-        return NetworkProtocol.CreatePayload(
-            writer =>
-            {
-                writer.Write(
-                    client.PlayerId
-                );
-
-                writer.Write(
-                    client.PlayerName ??
-                    "Player"
-                );
-
-                writer.Write(
-                    client.LastX
-                );
-
-                writer.Write(
-                    client.LastY
-                );
-
-                writer.Write(
-                    Math.Max(
-                        1,
-                        client.LastPartySize
-                    )
-                );
-            }
-        );
-    }
+    
 
 
     /*
@@ -8141,103 +7797,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    internal async Task SendWorldToClientAsync(
-        HostClientConnection client)
-    {
-        if (client == null)
-        {
-            return;
-        }
-
-        byte[] world =
-            BuildWorldTransferData();
-
-        if (
-            world == null ||
-            world.Length == 0)
-        {
-            client.SendError(
-                "Campaign world is unavailable."
-            );
-
-            return;
-        }
-
-        byte[] beginPayload =
-            NetworkProtocol.CreatePayload(
-                writer =>
-                {
-                    writer.Write(
-                        (long)world.Length
-                    );
-                }
-            );
-
-        client.Send(
-            new NetworkMessageData(
-                NetworkPacketType.WorldBegin,
-                beginPayload
-            )
-        );
-
-        const int chunkSize =
-            48 * 1024;
-
-        int offset = 0;
-
-        while (
-            offset < world.Length)
-        {
-            int count =
-                Math.Min(
-                    chunkSize,
-                    world.Length - offset
-                );
-
-            byte[] chunk =
-                new byte[count];
-
-            Buffer.BlockCopy(
-                world,
-                offset,
-                chunk,
-                0,
-                count
-            );
-
-            client.Send(
-                new NetworkMessageData(
-                    NetworkPacketType.WorldChunk,
-                    chunk
-                )
-            );
-
-            offset += count;
-
-            await Task.Yield();
-        }
-
-        client.Send(
-            new NetworkMessageData(
-                NetworkPacketType.WorldComplete,
-                Array.Empty<byte>()
-            )
-        );
-
-        client.Send(
-            new NetworkMessageData(
-                NetworkPacketType.WorldJoinAck,
-                NetworkProtocol.CreatePayload(
-                    writer =>
-                    {
-                        writer.Write(
-                            "World synchronization completed."
-                        );
-                    }
-                )
-            )
-        );
-    }
+    
 
 
     /*
@@ -8246,40 +7806,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    private static byte[] BuildWorldTransferData()
-    {
-        /*
-         * This method intentionally uses the existing
-         * project transfer mechanism when available.
-         *
-         * A save-backed Campaign should never be serialized
-         * by manually copying random Campaign objects.
-         */
-
-        byte[] existing =
-            ExistingWorldTransferProvider
-                .TryGetWorldData();
-
-        if (
-            existing != null &&
-            existing.Length > 0)
-        {
-            return existing;
-        }
-
-        /*
-         * Fallback:
-         *
-         * send a minimal valid payload instead of null.
-         *
-         * This prevents a client from waiting forever for
-         * WorldComplete after receiving WorldBegin.
-         */
-
-        return Encoding.UTF8.GetBytes(
-            "MULTIPLAYER_CAMPAIGN_WORLD"
-        );
-    }
+    
 
 
     /*
@@ -8288,33 +7815,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    internal void OnPlayerReady(
-        HostClientConnection client)
-    {
-        if (client == null)
-        {
-            return;
-        }
-
-        client.Ready =
-            true;
-
-        HostConsole.WriteLine(
-            "[MultiplayerCampaign] " +
-            "Player joined: " +
-            SanitizeName(
-                client.PlayerName
-            )
-        );
-
-        /*
-         * Initial host snapshot.
-         */
-
-        SendInitialSnapshots(
-            client
-        );
-    }
+    
 
 
     /*
@@ -8323,103 +7824,7 @@ public sealed class MultiplayerCampaignHost
      * ========================================================
      */
 
-    private void SendInitialSnapshots(
-        HostClientConnection target)
-    {
-        if (target == null)
-        {
-            return;
-        }
-
-        if (
-            Campaign.Current == null ||
-            MobileParty.MainParty == null)
-        {
-            return;
-        }
-
-        /*
-         * Host -> Client
-         */
-
-        CampaignVec2 hostPosition =
-            MobileParty.MainParty.Position;
-
-        int hostSize =
-            CampaignWorld.GetMainPartySize();
-
-        byte[] hostPayload =
-            NetworkProtocol.CreatePayload(
-                writer =>
-                {
-                    writer.Write(
-                        LocalPlayerState
-                            .GetNetworkId()
-                    );
-
-                    writer.Write(
-                        LocalPlayerState
-                            .GetDisplayName()
-                    );
-
-                    writer.Write(
-                        hostPosition.X
-                    );
-
-                    writer.Write(
-                        hostPosition.Y
-                    );
-
-                    writer.Write(
-                        hostSize
-                    );
-                }
-            );
-
-        target.Send(
-            new NetworkMessageData(
-                NetworkPacketType.PlayerSnapshot,
-                hostPayload
-            )
-        );
-
-        /*
-         * Existing other clients.
-         *
-         * The target build normally has only one remote
-         * client, but this keeps the server architecture
-         * valid.
-         */
-
-        HostClientConnection[] clients =
-            GetClientsSnapshot();
-
-        for (
-            int i = 0;
-            i < clients.Length;
-            i++)
-        {
-            HostClientConnection other =
-                clients[i];
-
-            if (
-                other == null ||
-                other == target ||
-                !other.Ready)
-            {
-                continue;
-            }
-
-            target.Send(
-                new NetworkMessageData(
-                    NetworkPacketType.PlayerSnapshot,
-                    BuildClientSnapshot(
-                        other
-                    )
-                )
-            );
-        }
-    }
+    
 
 
     /*
@@ -9436,18 +8841,6 @@ namespace MultiplayerCampaign
 
                     break;
 
-                case NetworkPacketType.PlayerSnapshot:
-                    HandlePlayerSnapshot(
-                        message.Payload
-                    );
-                    break;
-
-                case NetworkPacketType.PlayerLeave:
-                    HandlePlayerLeave(
-                        message.Payload
-                    );
-                    break;
-
                 case NetworkPacketType.WorldJoinAck:
                     HandleWorldJoinAck(
                         message.Payload
@@ -9625,23 +9018,9 @@ namespace MultiplayerCampaign
             );
         }
 
-        private void HandlePlayerSnapshot(
-            byte[] payload)
-        {
-            RemotePlayerManager
-                .QueueSnapshot(
-                    payload
-                );
-        }
+        
 
-        private void HandlePlayerLeave(
-            byte[] payload)
-        {
-            RemotePlayerManager
-                .QueueLeave(
-                    payload
-                );
-        }
+        
 
         public bool ConsumeWorldReady()
         {
@@ -11210,24 +10589,6 @@ internal static class MpcHandshakeProtocolFix
 
                 try
                 {
-                    MethodInfo onReady = AccessTools.Method(
-                        typeof(MultiplayerCampaignHost),
-                        "OnPlayerReady");
-
-                    if (onReady != null)
-                    {
-                        onReady.Invoke(
-                            MultiplayerCampaignSubModule.GetHost(),
-                            new object[] { __instance }
-                        );
-                    }
-                }
-                catch
-                {
-                }
-
-                try
-                {
                     HostConnectionEvents.Ready(__instance);
                 }
                 catch
@@ -11392,7 +10753,7 @@ internal static class MpcNetworkReconnectController
             try { NetworkIdentityService.Reset(); } catch { }
             try { MultiplayerSessionState.Reset(); } catch { }
             try { MultiplayerSessionId.Reset(); } catch { }
-            try { WorldTransferService.Reset(); } catch { }
+            try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MpcClientPartyRosterMirror.Clear(); } catch { }
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
@@ -11541,7 +10902,7 @@ internal static class MpcNetworkReconnectController
             try { HandshakeState.Reset(); } catch { }
             try { NetworkIdentityService.Reset(); } catch { }
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Connecting); } catch { }
-            try { WorldTransferService.Reset(); } catch { }
+            try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
         }
 

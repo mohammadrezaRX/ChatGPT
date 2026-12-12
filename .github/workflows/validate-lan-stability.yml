@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - lan-two-player-stability
+      - lan-world-sync-cleanup
   workflow_dispatch:
 
 permissions:

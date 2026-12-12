@@ -427,8 +427,7 @@ internal static class MasterCleanupRegistry
 
         try
         {
-            WorldTransferService
-                .Reset();
+            MultiplayerWorldTransfer.Clear();
         }
         catch
         {
@@ -1236,8 +1235,7 @@ internal static class FinalResetV2
         HostWorldStateController
             .Reset();
 
-        WorldTransferService
-            .Reset();
+        MultiplayerWorldTransfer.Clear();
 
         MultiplayerWorldTransfer
             .Clear();
@@ -1646,8 +1644,7 @@ internal static class FinalGlobalReset
 
         try
         {
-            WorldTransferService
-                .Reset();
+            MultiplayerWorldTransfer.Clear();
         }
         catch
         {
@@ -1656,15 +1653,6 @@ internal static class FinalGlobalReset
         try
         {
             MultiplayerWorldTransfer
-                .Clear();
-        }
-        catch
-        {
-        }
-
-        try
-        {
-            ExistingWorldTransferProvider
                 .Clear();
         }
         catch
@@ -2320,8 +2308,7 @@ internal static class UltimateCleanup
 
         try
         {
-            WorldTransferService
-                .Reset();
+            MultiplayerWorldTransfer.Clear();
         }
         catch
         {
@@ -3110,25 +3097,7 @@ internal static class MultiplayerCleanup
 
         try
         {
-            WorldPartySynchronizer
-                .Clear();
-        }
-        catch
-        {
-        }
-
-        try
-        {
             MultiplayerWorldTransfer
-                .Clear();
-        }
-        catch
-        {
-        }
-
-        try
-        {
-            ExistingWorldTransferProvider
                 .Clear();
         }
         catch
