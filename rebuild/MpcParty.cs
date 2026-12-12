@@ -1077,3 +1077,568 @@ namespace MultiplayerCampaignRebuildLayer
         }
     }
 }
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    internal sealed class MpcTroopStackData
+    {
+        public string CharacterId;
+        public int Number;
+        public int Wounded;
+        public int Xp;
+    }
+
+    internal sealed class MpcPartyRosterData
+    {
+        public string PartyId;
+        public string Name;
+        public string ClanId;
+        public string OwnerId;
+        public string HomeId;
+        public float X;
+        public float Y;
+        public readonly List<MpcTroopStackData> Troops =
+            new List<MpcTroopStackData>();
+    }
+
+    internal static class MpcPartyRosterCodec
+    {
+        private const string Magic = "MPCROSTER1";
+        private const int MaxPacketLength = 256 * 1024;
+        private const int MaxTroopTypes = 2048;
+
+        public static byte[] Encode(MobileParty party)
+        {
+            if (party == null || !party.IsActive ||
+                party.MemberRoster == null ||
+                string.IsNullOrWhiteSpace(party.StringId))
+                return null;
+
+            CampaignVec2 position = party.Position;
+            if (!NetworkUtilities.IsValidPosition(position.X, position.Y))
+                return null;
+
+            MpcPartyRosterData data = new MpcPartyRosterData
+            {
+                PartyId = party.StringId,
+                Name = party.Name != null ? party.Name.ToString() : "Party",
+                ClanId = party.ActualClan != null
+                    ? party.ActualClan.StringId
+                    : (party.Owner != null && party.Owner.Clan != null
+                        ? party.Owner.Clan.StringId
+                        : ""),
+                OwnerId = party.Owner != null ? party.Owner.StringId : "",
+                HomeId = party.HomeSettlement != null
+                    ? party.HomeSettlement.StringId
+                    : "",
+                X = position.X,
+                Y = position.Y
+            };
+
+            for (int i = 0; i < party.MemberRoster.Count; i++)
+            {
+                TroopRosterElement element = party.MemberRoster.GetElementCopyAtIndex(i);
+                if (element.Character == null ||
+                    element.Character.IsHero ||
+                    element.Number <= 0)
+                    continue;
+
+                data.Troops.Add(new MpcTroopStackData
+                {
+                    CharacterId = element.Character.StringId,
+                    Number = Math.Max(0, Math.Min(10000, element.Number)),
+                    Wounded = Math.Max(0, Math.Min(10000, element.WoundedNumber)),
+                    Xp = Math.Max(0, element.Xp)
+                });
+
+                if (data.Troops.Count >= MaxTroopTypes)
+                    break;
+            }
+
+            using (MemoryStream stream = new MemoryStream())
+            using (System.IO.BinaryWriter writer =
+                new System.IO.BinaryWriter(stream, Encoding.UTF8, true))
+            {
+                writer.Write(Magic);
+                writer.Write(data.PartyId ?? "");
+                writer.Write(data.Name ?? "Party");
+                writer.Write(data.ClanId ?? "");
+                writer.Write(data.OwnerId ?? "");
+                writer.Write(data.HomeId ?? "");
+                writer.Write(data.X);
+                writer.Write(data.Y);
+                writer.Write(data.Troops.Count);
+
+                for (int i = 0; i < data.Troops.Count; i++)
+                {
+                    MpcTroopStackData troop = data.Troops[i];
+                    writer.Write(troop.CharacterId ?? "");
+                    writer.Write(troop.Number);
+                    writer.Write(troop.Wounded);
+                    writer.Write(troop.Xp);
+                }
+
+                writer.Flush();
+                byte[] result = stream.ToArray();
+                return result.Length <= MaxPacketLength ? result : null;
+            }
+        }
+
+        public static bool TryDecode(
+            byte[] payload,
+            out MpcPartyRosterData data)
+        {
+            data = null;
+
+            if (payload == null || payload.Length == 0 ||
+                payload.Length > MaxPacketLength)
+                return false;
+
+            try
+            {
+                using (MemoryStream stream = new MemoryStream(payload))
+                using (System.IO.BinaryReader reader =
+                    new System.IO.BinaryReader(stream, Encoding.UTF8, true))
+                {
+                    if (reader.ReadString() != Magic)
+                        return false;
+
+                    MpcPartyRosterData parsed = new MpcPartyRosterData
+                    {
+                        PartyId = reader.ReadString(),
+                        Name = reader.ReadString(),
+                        ClanId = reader.ReadString(),
+                        OwnerId = reader.ReadString(),
+                        HomeId = reader.ReadString(),
+                        X = reader.ReadSingle(),
+                        Y = reader.ReadSingle()
+                    };
+
+                    if (string.IsNullOrWhiteSpace(parsed.PartyId) ||
+                        parsed.PartyId.Length > 256 ||
+                        parsed.Name.Length > 128 ||
+                        parsed.ClanId.Length > 256 ||
+                        parsed.OwnerId.Length > 256 ||
+                        parsed.HomeId.Length > 256 ||
+                        !NetworkUtilities.IsValidPosition(parsed.X, parsed.Y))
+                        return false;
+
+                    int count = reader.ReadInt32();
+                    if (count < 0 || count > MaxTroopTypes)
+                        return false;
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        MpcTroopStackData troop = new MpcTroopStackData
+                        {
+                            CharacterId = reader.ReadString(),
+                            Number = reader.ReadInt32(),
+                            Wounded = reader.ReadInt32(),
+                            Xp = reader.ReadInt32()
+                        };
+
+                        if (string.IsNullOrWhiteSpace(troop.CharacterId) ||
+                            troop.CharacterId.Length > 256 ||
+                            troop.Number < 0 || troop.Number > 10000 ||
+                            troop.Wounded < 0 || troop.Wounded > troop.Number ||
+                            troop.Xp < 0)
+                            return false;
+
+                        parsed.Troops.Add(troop);
+                    }
+
+                    if (stream.Position != stream.Length)
+                        return false;
+
+                    data = parsed;
+                    return true;
+                }
+            }
+            catch
+            {
+                data = null;
+                return false;
+            }
+        }
+
+        public static int ComputeHash(MobileParty party)
+        {
+            if (party == null || party.MemberRoster == null)
+                return 0;
+
+            unchecked
+            {
+                int hash = 17;
+                for (int i = 0; i < party.MemberRoster.Count; i++)
+                {
+                    TroopRosterElement element = party.MemberRoster.GetElementCopyAtIndex(i);
+                    if (element.Character == null || element.Character.IsHero)
+                        continue;
+
+                    hash = hash * 31 + element.Character.StringId.GetHashCode();
+                    hash = hash * 31 + element.Number;
+                    hash = hash * 31 + element.WoundedNumber;
+                    hash = hash * 31 + element.Xp;
+                }
+
+                hash = hash * 31 + (party.ActualClan != null
+                    ? party.ActualClan.StringId.GetHashCode()
+                    : 0);
+
+                return hash;
+            }
+        }
+    }
+
+    internal static class MpcClientPartyRosterMirror
+    {
+        private static readonly ConcurrentQueue<MpcPartyRosterData> Pending =
+            new ConcurrentQueue<MpcPartyRosterData>();
+
+        private static readonly Dictionary<string, MpcPartyRosterData> Deferred =
+            new Dictionary<string, MpcPartyRosterData>(StringComparer.Ordinal);
+
+        private static int _created;
+        private static int _updated;
+        private static int _failed;
+
+        public static void Enqueue(byte[] payload)
+        {
+            MpcPartyRosterData data;
+            if (MpcPartyRosterCodec.TryDecode(payload, out data) && data != null)
+                Pending.Enqueue(data);
+        }
+
+        public static void Flush()
+        {
+            if (Campaign.Current == null)
+                return;
+
+            int processed = 0;
+            while (processed < 256 && Pending.TryDequeue(out MpcPartyRosterData data))
+            {
+                processed++;
+                if (data == null)
+                    continue;
+
+                try
+                {
+                    if (!Apply(data))
+                        Deferred[data.PartyId] = data;
+                }
+                catch (Exception ex)
+                {
+                    _failed++;
+                    if (_failed <= 5)
+                        HostConsole.WriteLine("[!] Could not mirror party roster " +
+                            data.PartyId + ": " + ex.Message);
+                }
+            }
+
+            if (Deferred.Count == 0)
+                return;
+
+            List<string> resolved = new List<string>();
+            foreach (KeyValuePair<string, MpcPartyRosterData> item in Deferred)
+            {
+                try
+                {
+                    if (Apply(item.Value))
+                        resolved.Add(item.Key);
+                }
+                catch (Exception ex)
+                {
+                    _failed++;
+                    if (_failed <= 5)
+                        HostConsole.WriteLine("[!] Deferred party mirror failed " +
+                            item.Key + ": " + ex.Message);
+                }
+            }
+
+            for (int i = 0; i < resolved.Count; i++)
+                Deferred.Remove(resolved[i]);
+        }
+
+        private static bool Apply(MpcPartyRosterData data)
+        {
+            if (data == null || Campaign.Current == null)
+                return false;
+
+            MobileParty party = FindParty(data.PartyId);
+            if (party == null)
+            {
+                if (data.Troops.Count == 0)
+                    return false;
+
+                party = Create(data);
+                if (party == null)
+                    return false;
+
+                _created++;
+            }
+
+            SyncTroops(party.MemberRoster, data.Troops);
+            MpcClientMapMotion.Place(party, data.X, data.Y, true);
+
+            if (_updated < int.MaxValue)
+                _updated++;
+
+            return true;
+        }
+
+        private static MobileParty FindParty(string partyId)
+        {
+            if (string.IsNullOrWhiteSpace(partyId))
+                return null;
+
+            foreach (MobileParty candidate in MobileParty.All)
+            {
+                if (candidate != null &&
+                    string.Equals(candidate.StringId, partyId, StringComparison.Ordinal))
+                    return candidate;
+            }
+
+            return null;
+        }
+
+        private static MobileParty Create(MpcPartyRosterData data)
+        {
+            Clan clan = FindClan(data.ClanId);
+            if (clan == null)
+                return null;
+
+            Hero owner = string.IsNullOrWhiteSpace(data.OwnerId)
+                ? null
+                : Hero.Find(data.OwnerId);
+
+            Settlement home = FindSettlement(data.HomeId);
+            if (home == null)
+                home = clan.HomeSettlement;
+
+            if (home == null)
+                return null;
+
+            TroopRoster roster = TroopRoster.CreateDummyTroopRoster();
+            for (int i = 0; i < data.Troops.Count; i++)
+            {
+                MpcTroopStackData stack = data.Troops[i];
+                CharacterObject character =
+                    MBObjectManager.Instance.GetObject<CharacterObject>(stack.CharacterId);
+
+                if (character == null || character.IsHero)
+                    continue;
+
+                roster.AddToCounts(
+                    character,
+                    stack.Number,
+                    false,
+                    stack.Wounded,
+                    stack.Xp,
+                    true,
+                    -1
+                );
+            }
+
+            if (roster.TotalManCount <= 0)
+                return null;
+
+            MobileParty created =
+                TaleWorlds.CampaignSystem.Party.PartyComponents.CustomPartyComponent
+                    .CreateCustomPartyWithTroopRoster(
+                        new CampaignVec2(new Vec2(data.X, data.Y), true),
+                        0f,
+                        home,
+                        new TextObject(string.IsNullOrWhiteSpace(data.Name) ? "Party" : data.Name),
+                        clan,
+                        roster,
+                        TroopRoster.CreateDummyTroopRoster(),
+                        owner,
+                        "",
+                        "",
+                        4f,
+                        false
+                    );
+
+            if (created == null)
+                return null;
+
+            Rename(created, data.PartyId);
+
+            try
+            {
+                if (created.Ai != null)
+                    created.Ai.SetDoNotMakeNewDecisions(true);
+            }
+            catch
+            {
+            }
+
+            return created;
+        }
+
+        private static void SyncTroops(
+            TroopRoster roster,
+            List<MpcTroopStackData> target)
+        {
+            if (roster == null || target == null)
+                return;
+
+            Dictionary<CharacterObject, MpcTroopStackData> desired =
+                new Dictionary<CharacterObject, MpcTroopStackData>();
+
+            for (int i = 0; i < target.Count; i++)
+            {
+                MpcTroopStackData stack = target[i];
+                CharacterObject character =
+                    MBObjectManager.Instance.GetObject<CharacterObject>(stack.CharacterId);
+
+                if (character == null || character.IsHero)
+                    continue;
+
+                desired[character] = stack;
+            }
+
+            HashSet<CharacterObject> existing =
+                new HashSet<CharacterObject>();
+
+            for (int i = roster.Count - 1; i >= 0; i--)
+            {
+                TroopRosterElement element = roster.GetElementCopyAtIndex(i);
+                if (element.Character == null || element.Character.IsHero)
+                    continue;
+
+                existing.Add(element.Character);
+
+                MpcTroopStackData targetStack;
+                if (desired.TryGetValue(element.Character, out targetStack))
+                {
+                    int numberDelta = targetStack.Number - element.Number;
+                    int woundedDelta = targetStack.Wounded - element.WoundedNumber;
+                    int xpDelta = targetStack.Xp - element.Xp;
+
+                    if (numberDelta != 0 || woundedDelta != 0 || xpDelta != 0)
+                    {
+                        roster.AddToCounts(
+                            element.Character,
+                            numberDelta,
+                            false,
+                            woundedDelta,
+                            xpDelta,
+                            true,
+                            -1
+                        );
+                    }
+                }
+                else
+                {
+                    roster.AddToCounts(
+                        element.Character,
+                        -element.Number,
+                        false,
+                        -element.WoundedNumber,
+                        -element.Xp,
+                        true,
+                        -1
+                    );
+                }
+            }
+
+            foreach (KeyValuePair<CharacterObject, MpcTroopStackData> item in desired)
+            {
+                if (existing.Contains(item.Key))
+                    continue;
+
+                roster.AddToCounts(
+                    item.Key,
+                    item.Value.Number,
+                    false,
+                    item.Value.Wounded,
+                    item.Value.Xp,
+                    true,
+                    -1
+                );
+            }
+        }
+
+        private static Clan FindClan(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return null;
+
+            foreach (Clan clan in Clan.All)
+            {
+                if (clan != null &&
+                    string.Equals(clan.StringId, id, StringComparison.Ordinal))
+                    return clan;
+            }
+
+            return null;
+        }
+
+        private static Settlement FindSettlement(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return null;
+
+            foreach (Settlement settlement in Settlement.All)
+            {
+                if (settlement != null &&
+                    string.Equals(settlement.StringId, id, StringComparison.Ordinal))
+                    return settlement;
+            }
+
+            return null;
+        }
+
+        private static void Rename(MobileParty party, string id)
+        {
+            Type type = party.GetType();
+            while (type != null)
+            {
+                PropertyInfo property = type.GetProperty(
+                    "StringId",
+                    BindingFlags.DeclaredOnly |
+                    BindingFlags.Instance |
+                    BindingFlags.Public |
+                    BindingFlags.NonPublic
+                );
+
+                if (property != null && property.GetSetMethod(true) != null)
+                {
+                    property.GetSetMethod(true).Invoke(party, new object[] { id });
+                    return;
+                }
+
+                FieldInfo field = type.GetField(
+                    "<StringId>k__BackingField",
+                    BindingFlags.DeclaredOnly |
+                    BindingFlags.Instance |
+                    BindingFlags.NonPublic
+                );
+
+                if (field != null)
+                {
+                    field.SetValue(party, id);
+                    return;
+                }
+
+                type = type.BaseType;
+            }
+
+            throw new InvalidOperationException("Could not preserve the host party StringId.");
+        }
+
+        public static void Clear()
+        {
+            while (Pending.TryDequeue(out _))
+            {
+            }
+
+            Deferred.Clear();
+            _created = 0;
+            _updated = 0;
+            _failed = 0;
+        }
+    }
+}
