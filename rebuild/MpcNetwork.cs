@@ -8696,7 +8696,9 @@ namespace MultiplayerCampaign
 
         WorldJoinAck = 13,
 
-        PlayerAction = 14
+        PlayerAction = 14,
+
+        PartyRoster = 15
     }
 
 
@@ -9412,6 +9414,12 @@ namespace MultiplayerCampaign
                             ex.Message
                         );
                     }
+                    break;
+
+                case NetworkPacketType.PartyRoster:
+                    MultiplayerCampaignRebuildLayer
+                        .MpcClientPartyRosterMirror
+                        .Enqueue(message.Payload);
                     break;
 
                 case NetworkPacketType.Error:
@@ -10228,6 +10236,9 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static float ClientTimer;
         private static float HostTimer;
+        private static float RosterTimer;
+        private static readonly Dictionary<string, int> PartyRosterHashes =
+            new Dictionary<string, int>(StringComparer.Ordinal);
         private static long Revision;
         private static double LastHostTimeMs;
         private static DateTime LastHostTimeUtc = DateTime.MinValue;
@@ -10256,6 +10267,7 @@ namespace MultiplayerCampaignRebuildLayer
                 {
                     MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
                     MpcClientMapMotion.Tick(dt);
+                    MpcClientPartyRosterMirror.Flush();
                     ClientTimer += ClampDt(dt);
                     if (ClientTimer >= 0.10f)
                     {
@@ -10273,6 +10285,13 @@ namespace MultiplayerCampaignRebuildLayer
                         HostTimer = 0f;
                         BroadcastHostState();
                         BroadcastWorldParties();
+                    }
+
+                    RosterTimer += ClampDt(dt);
+                    if (RosterTimer >= 1.0f)
+                    {
+                        RosterTimer = 0f;
+                        BroadcastChangedPartyRosters();
                     }
                 }
             }
@@ -10577,6 +10596,82 @@ namespace MultiplayerCampaignRebuildLayer
             }
         }
 
+        private static void BroadcastChangedPartyRosters()
+        {
+            MultiplayerCampaignHost host =
+                MultiplayerCampaignSubModule.GetHost();
+
+            if (host == null || Campaign.Current == null)
+                return;
+
+            HostClientConnection[] clients =
+                host.GetClientsSnapshot();
+
+            if (clients == null || clients.Length == 0)
+                return;
+
+            HashSet<string> currentIds = new HashSet<string>(StringComparer.Ordinal);
+            int sent = 0;
+
+            foreach (MobileParty party in MobileParty.All)
+            {
+                if (party == null || !party.IsActive ||
+                    party.MemberRoster == null ||
+                    string.IsNullOrWhiteSpace(party.StringId))
+                    continue;
+
+                currentIds.Add(party.StringId);
+
+                int hash = MpcPartyRosterCodec.ComputeHash(party);
+                int oldHash;
+                if (PartyRosterHashes.TryGetValue(party.StringId, out oldHash) &&
+                    oldHash == hash)
+                    continue;
+
+                byte[] payload = MpcPartyRosterCodec.Encode(party);
+                if (payload == null || payload.Length == 0)
+                    continue;
+
+                for (int i = 0; i < clients.Length; i++)
+                {
+                    HostClientConnection connection = clients[i];
+                    if (connection == null || !connection.IsConnected ||
+                        !connection.Ready)
+                        continue;
+
+                    try
+                    {
+                        connection.Send(new NetworkMessageData(
+                            NetworkPacketType.PartyRoster,
+                            payload
+                        ));
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                PartyRosterHashes[party.StringId] = hash;
+                sent++;
+
+                if (sent >= 256)
+                    break;
+            }
+
+            if (PartyRosterHashes.Count > currentIds.Count + 64)
+            {
+                List<string> stale = new List<string>();
+                foreach (string id in PartyRosterHashes.Keys)
+                {
+                    if (!currentIds.Contains(id))
+                        stale.Add(id);
+                }
+
+                for (int i = 0; i < stale.Count; i++)
+                    PartyRosterHashes.Remove(stale[i]);
+            }
+        }
+
         public static bool ProcessNetworkPayload(
             byte[] payload,
             bool fromHost)
@@ -10688,6 +10783,10 @@ namespace MultiplayerCampaignRebuildLayer
         {
             ClientTimer = 0f;
             HostTimer = 0f;
+            RosterTimer = 0f;
+            PartyRosterHashes.Clear();
+            MpcClientPartyRosterMirror.Clear();
+            MpcClientMapMotion.Clear();
             Revision = 0;
             LastHostTimeMs = 0d;
             LastHostTimeUtc = DateTime.MinValue;
