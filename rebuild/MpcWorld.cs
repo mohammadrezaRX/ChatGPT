@@ -2177,10 +2177,15 @@ internal static class MpcWorldTransferGuardState
     {
         private static bool Prefix(HostClientConnection __instance, ref Task __result)
         {
-            if (MpcWorldTransferGuardState.AllowInitial(__instance))
-                return true;
-
             __result = Task.CompletedTask;
+            try
+            {
+                HostConsole.WriteLine("[*] Suppressed legacy cached-world send; join uses a fresh host campaign save.");
+            }
+            catch
+            {
+            }
+
             return false;
         }
     }
@@ -2263,12 +2268,9 @@ internal static class MpcWorldTransferRuntimeFix
     {
         private static bool Prefix(HostClientConnection client)
         {
-            if (MpcWorldTransferRuntimeFix.ShouldSendWorld(client))
-                return true;
-
             try
             {
-                HostConsole.WriteLine("[*] Duplicate world transfer suppressed for this client.");
+                HostConsole.WriteLine("[*] Suppressed legacy ExistingWorldTransferProvider send; authoritative save transfer owns this join.");
             }
             catch
             {
@@ -2300,9 +2302,10 @@ namespace MultiplayerCampaignRebuildLayer
 {
     internal static class MpcHostCampaignSaveTransfer
     {
-        private const string SaveName = "mcc_lan_host_transfer";
+        private const string SaveNamePrefix = "mcc_h_";
 
         private static readonly object Sync = new object();
+        private static string _saveName;
         private static HostClientConnection _client;
         private static Action<string> _onError;
         private static DateTime _startedUtc;
@@ -2311,16 +2314,43 @@ namespace MultiplayerCampaignRebuildLayer
         private static bool _callbackFailed;
         private static string _callbackError;
 
-        private static string SavePath
+        private static string BuildSavePath(string saveName)
         {
-            get
+            if (string.IsNullOrWhiteSpace(saveName))
+                throw new ArgumentException("A host transfer save name is required.", "saveName");
+
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Personal),
+                "Mount and Blade II Bannerlord",
+                "Game Saves",
+                saveName + ".sav"
+            );
+        }
+
+        private static void CleanupTemporarySave(string saveName, string savePath)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                return;
+
+            bool deletedByGame = false;
+            try
             {
-                return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                    "Mount and Blade II Bannerlord",
-                    "Game Saves",
-                    SaveName + ".sav"
-                );
+                deletedByGame = MBSaveLoad.DeleteSaveGame(saveName);
+            }
+            catch
+            {
+            }
+
+            if (!deletedByGame)
+            {
+                try
+                {
+                    if (File.Exists(savePath))
+                        File.Delete(savePath);
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -2330,6 +2360,8 @@ namespace MultiplayerCampaignRebuildLayer
         {
             if (client == null || !client.IsConnected)
                 return;
+
+            string saveName = SaveNamePrefix + Guid.NewGuid().ToString("N");
 
             lock (Sync)
             {
@@ -2343,6 +2375,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _client = client;
                 _onError = onError;
                 _startedUtc = DateTime.UtcNow;
+                _saveName = saveName;
                 _callbackCompleted = false;
                 _callbackFailed = false;
                 _callbackError = null;
@@ -2350,26 +2383,18 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                string directory = Path.GetDirectoryName(SavePath);
+                string savePath = BuildSavePath(saveName);
+                string directory = Path.GetDirectoryName(savePath);
                 if (string.IsNullOrWhiteSpace(directory))
                     throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                 Directory.CreateDirectory(directory);
 
-                try
-                {
-                    if (File.Exists(SavePath))
-                        File.Delete(SavePath);
-                }
-                catch
-                {
-                }
-
                 CampaignEventDispatcher.Instance.OnBeforeSave();
 
                 MBSaveLoad.SaveAsCurrentGame(
                     Campaign.Current.SaveHandler.GetSaveMetaData(),
-                    SaveName,
+                    saveName,
                     result =>
                     {
                         lock (Sync)
@@ -2397,6 +2422,7 @@ namespace MultiplayerCampaignRebuildLayer
             bool callbackCompleted;
             bool callbackFailed;
             string callbackError;
+            string saveName;
 
             lock (Sync)
             {
@@ -2407,7 +2433,16 @@ namespace MultiplayerCampaignRebuildLayer
                 callbackCompleted = _callbackCompleted;
                 callbackFailed = _callbackFailed;
                 callbackError = _callbackError;
+                saveName = _saveName;
             }
+
+            if (string.IsNullOrWhiteSpace(saveName))
+            {
+                FinishWithError("The host campaign save transaction lost its unique save name.");
+                return;
+            }
+
+            string savePath = BuildSavePath(saveName);
 
             if (client == null || !client.IsConnected)
             {
@@ -2435,15 +2470,15 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                if (!File.Exists(SavePath))
+                if (!File.Exists(savePath))
                     return;
 
-                FileInfo info = new FileInfo(SavePath);
+                FileInfo info = new FileInfo(savePath);
                 if (info.Length <= 0 ||
                     info.LastWriteTimeUtc < _startedUtc.AddSeconds(-1))
                     return;
 
-                byte[] bytes = File.ReadAllBytes(SavePath);
+                byte[] bytes = File.ReadAllBytes(savePath);
                 if (bytes == null || bytes.Length == 0)
                     return;
 
@@ -2459,8 +2494,10 @@ namespace MultiplayerCampaignRebuildLayer
                     _client = null;
                     _onError = null;
                     _callbackCompleted = false;
+                    _saveName = null;
                 }
 
+                CleanupTemporarySave(saveName, savePath);
                 _ = SendToGuestAsync(client, bytes);
             }
             catch (IOException)
@@ -2508,6 +2545,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _client = null;
                 callback = _onError;
                 _onError = null;
+                _saveName = null;
             }
 
             HostConsole.WriteLine("[!] " + message);
@@ -2525,8 +2563,9 @@ namespace MultiplayerCampaignRebuildLayer
             BindingPlayer
         }
 
-        private const string ClientSaveName = "mcc_lan_guest";
+        private const string ClientSaveNamePrefix = "mcc_g_";
         private static readonly object Sync = new object();
+        private static string _clientSaveName;
         private static LoadPhase _phase;
         private static DateTime _phaseStartedUtc;
         private static float _menuStableSeconds;
@@ -2535,16 +2574,44 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _partyId;
         private static string _lastError;
 
-        private static string SavePath
+        private static string BuildSavePath(string saveName)
         {
-            get
+            if (string.IsNullOrWhiteSpace(saveName))
+                throw new ArgumentException("A guest transfer save name is required.", "saveName");
+
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Personal),
+                "Mount and Blade II Bannerlord",
+                "Game Saves",
+                saveName + ".sav"
+            );
+        }
+
+        private static void CleanupTemporarySave(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                return;
+
+            bool deletedByGame = false;
+            try
             {
-                return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                    "Mount and Blade II Bannerlord",
-                    "Game Saves",
-                    ClientSaveName + ".sav"
-                );
+                deletedByGame = MBSaveLoad.DeleteSaveGame(saveName);
+            }
+            catch
+            {
+            }
+
+            if (!deletedByGame)
+            {
+                try
+                {
+                    string savePath = BuildSavePath(saveName);
+                    if (File.Exists(savePath))
+                        File.Delete(savePath);
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -2563,6 +2630,8 @@ namespace MultiplayerCampaignRebuildLayer
                 return false;
             }
 
+            string clientSaveName = ClientSaveNamePrefix + Guid.NewGuid().ToString("N");
+
             lock (Sync)
             {
                 if (_phase != LoadPhase.Idle)
@@ -2570,16 +2639,18 @@ namespace MultiplayerCampaignRebuildLayer
 
                 try
                 {
-                    string directory = Path.GetDirectoryName(SavePath);
+                    string clientSavePath = BuildSavePath(clientSaveName);
+                    string directory = Path.GetDirectoryName(clientSavePath);
                     if (string.IsNullOrWhiteSpace(directory))
                         throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                     Directory.CreateDirectory(directory);
-                    File.WriteAllBytes(SavePath, saveBytes);
+                    File.WriteAllBytes(clientSavePath, saveBytes);
 
-                    if (!MBSaveLoad.IsSaveGameFileExists(ClientSaveName))
+                    if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
                         throw new InvalidOperationException("Bannerlord did not register the received campaign save.");
 
+                    _clientSaveName = clientSaveName;
                     _heroId = heroId;
                     _clanId = clanId;
                     _partyId = partyId;
@@ -2594,6 +2665,7 @@ namespace MultiplayerCampaignRebuildLayer
                 {
                     _lastError = ex.Message;
                     HostConsole.WriteLine("[!] Could not write the received campaign save: " + ex.Message);
+                    CleanupTemporarySave(clientSaveName);
                     return false;
                 }
             }
@@ -2621,6 +2693,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _partyId = "";
                 _lastError = null;
                 _menuStableSeconds = 0f;
+                _clientSaveName = null;
             }
 
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
@@ -2668,7 +2741,14 @@ namespace MultiplayerCampaignRebuildLayer
 
                 try
                 {
-                    LoadResult result = MBSaveLoad.LoadSaveGameData(ClientSaveName);
+                    string clientSaveName;
+                    lock (Sync)
+                        clientSaveName = _clientSaveName;
+
+                    if (string.IsNullOrWhiteSpace(clientSaveName))
+                        throw new InvalidOperationException("The received campaign save name is missing.");
+
+                    LoadResult result = MBSaveLoad.LoadSaveGameData(clientSaveName);
                     if (result == null || !result.Successful)
                         throw new InvalidOperationException("The transferred host campaign save could not be loaded.");
 
@@ -2718,12 +2798,14 @@ namespace MultiplayerCampaignRebuildLayer
             string heroId;
             string clanId;
             string partyId;
+            string clientSaveName;
 
             lock (Sync)
             {
                 heroId = _heroId;
                 clanId = _clanId;
                 partyId = _partyId;
+                clientSaveName = _clientSaveName;
             }
 
             Hero hero = Hero.Find(heroId);
@@ -2800,7 +2882,10 @@ namespace MultiplayerCampaignRebuildLayer
                     _heroId = "";
                     _clanId = "";
                     _partyId = "";
+                    _clientSaveName = null;
                 }
+
+                CleanupTemporarySave(clientSaveName);
 
                 HostConsole.WriteLine(
                     "[*] Bound to real host campaign entities: hero=" +
@@ -2821,14 +2906,18 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void Fail(string message)
         {
+            string clientSaveName;
             lock (Sync)
             {
                 _phase = LoadPhase.Idle;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
+                clientSaveName = _clientSaveName;
+                _clientSaveName = null;
             }
 
+            CleanupTemporarySave(clientSaveName);
             HostConsole.WriteLine("[!] " + message);
             CampaignMessageFeed.Show(message);
 
