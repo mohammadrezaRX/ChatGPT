@@ -10529,7 +10529,7 @@ namespace MultiplayerCampaignRebuildLayer
             if (parties == null)
                 return;
 
-            int count = Math.Min(64, parties.Count);
+            int count = parties.Count;
             for (int p = 0; p < count; p++)
             {
                 MobileParty party = parties[p];
@@ -11093,6 +11093,23 @@ internal static class MpcNetworkReconnectController
             try { MultiplayerSessionId.Reset(); } catch { }
             try { WorldTransferService.Reset(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
+            try { MpcClientPartyRosterMirror.Clear(); } catch { }
+            try { MpcClientWorldRelationsMirror.Clear(); } catch { }
+            try { MpcClientMapMotion.Clear(); } catch { }
+
+            try
+            {
+                if (Campaign.Current != null)
+                {
+                    Campaign.Current.SetTimeControlModeLock(false);
+                    Campaign.Current.TimeControlMode =
+                        (CampaignTimeControlMode)3;
+                }
+            }
+            catch
+            {
+            }
+
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Disconnected); } catch { }
         }
 
