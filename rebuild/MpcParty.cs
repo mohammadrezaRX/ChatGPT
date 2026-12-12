@@ -1434,6 +1434,35 @@ namespace MultiplayerCampaignRebuildLayer
             return true;
         }
 
+        /*
+         * Host-side application for the one authenticated remote human
+         * party. It deliberately does not create missing parties or
+         * apply the guest-supplied position: movement remains host-owned.
+         */
+        public static bool ApplyAuthorizedGuestRoster(
+            MpcPartyRosterData data,
+            RemoteCampaignPlayerRecord record)
+        {
+            if (Campaign.Current == null || data == null || record == null)
+                return false;
+
+            if (!string.Equals(data.PartyId, record.PartyId, StringComparison.Ordinal) ||
+                !string.Equals(data.OwnerId, record.HeroId, StringComparison.Ordinal))
+                return false;
+
+            MobileParty party = FindParty(record.PartyId);
+            Hero hero = Hero.Find(record.HeroId);
+
+            if (party == null || hero == null ||
+                party.LeaderHero != hero ||
+                hero.PartyBelongedTo != party ||
+                party.MapEvent != null)
+                return false;
+
+            SyncTroops(party.MemberRoster, data.Troops);
+            return true;
+        }
+
         private static MobileParty FindParty(string partyId)
         {
             if (string.IsNullOrWhiteSpace(partyId))
