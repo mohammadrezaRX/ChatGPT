@@ -2332,25 +2332,21 @@ namespace MultiplayerCampaignRebuildLayer
             if (string.IsNullOrWhiteSpace(saveName))
                 return;
 
-            bool deletedByGame = false;
             try
             {
-                deletedByGame = MBSaveLoad.DeleteSaveGame(saveName);
+                MBSaveLoad.DeleteSaveGame(saveName);
             }
             catch
             {
             }
 
-            if (!deletedByGame)
+            try
             {
-                try
-                {
-                    if (File.Exists(savePath))
-                        File.Delete(savePath);
-                }
-                catch
-                {
-                }
+                if (File.Exists(savePath))
+                    File.Delete(savePath);
+            }
+            catch
+            {
             }
         }
 
@@ -2399,6 +2395,10 @@ namespace MultiplayerCampaignRebuildLayer
                     {
                         lock (Sync)
                         {
+                            if (!_active ||
+                                !string.Equals(_saveName, saveName, StringComparison.Ordinal))
+                                return;
+
                             _callbackCompleted = true;
                             _callbackFailed = (int)result.Item1 != 0;
                             _callbackError = result.Item2;
@@ -2535,6 +2535,7 @@ namespace MultiplayerCampaignRebuildLayer
         private static void FinishWithError(string message)
         {
             Action<string> callback;
+            string saveName;
             lock (Sync)
             {
                 if (!_active)
@@ -2545,8 +2546,12 @@ namespace MultiplayerCampaignRebuildLayer
                 _client = null;
                 callback = _onError;
                 _onError = null;
+                saveName = _saveName;
                 _saveName = null;
             }
+
+            if (!string.IsNullOrWhiteSpace(saveName))
+                CleanupTemporarySave(saveName, BuildSavePath(saveName));
 
             HostConsole.WriteLine("[!] " + message);
             callback?.Invoke(message);
@@ -2646,16 +2651,15 @@ namespace MultiplayerCampaignRebuildLayer
 
                     Directory.CreateDirectory(directory);
 
-                    bool deletedByGame = false;
                     try
                     {
-                        deletedByGame = MBSaveLoad.DeleteSaveGame(clientSaveName);
+                        MBSaveLoad.DeleteSaveGame(clientSaveName);
                     }
                     catch
                     {
                     }
 
-                    if (!deletedByGame && File.Exists(clientSavePath))
+                    if (File.Exists(clientSavePath))
                         File.Delete(clientSavePath);
 
                     if (File.Exists(clientSavePath))
