@@ -781,7 +781,9 @@ namespace MultiplayerCampaignRebuildLayer
                 hero.SetName(heroName, heroName);
                 hero.SetNewOccupation((Occupation)3);
                 // NativeCoop activates the player hero before spawning its campaign party.
-                hero.ChangeState((CharacterStates)1);
+                // Resolve the enum/method reflectively because the Bannerlord 1.3.4
+                // reference assemblies do not expose CharacterStates in the same namespace.
+                ActivateHero(hero);
                 clan.SetLeader(hero);
                 hero.SetHasMet();
 
@@ -828,6 +830,65 @@ namespace MultiplayerCampaignRebuildLayer
                 error = ex.Message;
                 HostConsole.WriteLine("[!] Guest entity creation failed: " + ex);
                 return false;
+            }
+        }
+
+        private static void ActivateHero(Hero hero)
+        {
+            if (hero == null)
+                return;
+
+            try
+            {
+                for (Type type = typeof(Hero); type != null; type = type.BaseType)
+                {
+                    MethodInfo[] methods = type.GetMethods(
+                        BindingFlags.Instance |
+                        BindingFlags.Public |
+                        BindingFlags.NonPublic |
+                        BindingFlags.DeclaredOnly
+                    );
+
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo method = methods[i];
+                        if (!string.Equals(method.Name, "ChangeState", StringComparison.Ordinal))
+                            continue;
+
+                        ParameterInfo[] parameters = method.GetParameters();
+                        if (parameters.Length != 1 || !parameters[0].ParameterType.IsEnum)
+                            continue;
+
+                        method.Invoke(
+                            hero,
+                            new object[] { Enum.ToObject(parameters[0].ParameterType, 1) }
+                        );
+                        return;
+                    }
+                }
+
+                PropertyInfo stateProperty = typeof(Hero).GetProperty(
+                    "State",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+                );
+
+                if (stateProperty != null && stateProperty.PropertyType.IsEnum)
+                {
+                    MethodInfo setter = stateProperty.GetSetMethod(true);
+                    if (setter != null)
+                    {
+                        setter.Invoke(
+                            hero,
+                            new object[] { Enum.ToObject(stateProperty.PropertyType, 1) }
+                        );
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] Could not explicitly activate the joining Hero: " + ex.Message
+                );
             }
         }
 
