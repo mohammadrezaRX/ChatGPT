@@ -98,6 +98,20 @@ namespace MultiplayerCampaign
             ).PatchAll();
         }
 
+        protected override void OnApplicationTick(float dt)
+        {
+            base.OnApplicationTick(dt);
+
+            /*
+             * The transferred campaign must survive the old Campaign
+             * being closed. This loader therefore advances from the
+             * module tick, including while Bannerlord is at the menu.
+             */
+            MultiplayerCampaignRebuildLayer
+                .MpcClientCampaignTransfer
+                .Tick(dt);
+        }
+
         protected override void OnGameStart(
             Game game,
             IGameStarter gameStarter)
