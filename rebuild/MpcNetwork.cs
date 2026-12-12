@@ -379,36 +379,47 @@ internal sealed class HostClientConnection
     private void HandleHello(
         byte[] payload)
     {
-        string requestedName =
-            NetworkProtocol.ReadString(
-                payload
-            );
+        /*
+         * A connection may complete the handshake only once.
+         * The client sends: protocol version, client ID, name.
+         */
+        if (!string.IsNullOrWhiteSpace(PlayerId))
+        {
+            SendError("Handshake has already completed.");
+            Close();
+            return;
+        }
 
+        string requestedId;
+        string requestedName;
+
+        if (!SessionHandshake.ReadHello(
+                payload,
+                out requestedId,
+                out requestedName))
+        {
+            SendError("Invalid hello packet or unsupported protocol.");
+            Close();
+            return;
+        }
+
+        /*
+         * The host owns the authoritative network identity.
+         * The client-provided ID is parsed for protocol validation
+         * but is not trusted as the server-side identity.
+         */
         PlayerId =
-            Guid.NewGuid().ToString(
-                "N"
-            );
+            Guid.NewGuid().ToString("N");
 
         PlayerName =
-            SanitizeName(
-                requestedName
-            );
+            SanitizeName(requestedName);
 
         Send(
             new NetworkMessageData(
                 NetworkPacketType.Welcome,
-                NetworkProtocol.CreatePayload(
-                    writer =>
-                    {
-                        writer.Write(
-                            "Connected as " +
-                            PlayerName
-                        );
-
-                        writer.Write(
-                            PlayerId
-                        );
-                    }
+                SessionHandshake.BuildWelcome(
+                    PlayerId,
+                    "Connected to Host"
                 )
             )
         );
@@ -420,8 +431,8 @@ internal sealed class HostClientConnection
         );
 
         /*
-         * Client already has the local MCC save.
-         * Only the logical world session is synchronized.
+         * The client uses its own matching MCC save.
+         * The welcome packet binds it to this host's session ID.
          */
     }
 
