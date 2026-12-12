@@ -9401,33 +9401,42 @@ namespace MultiplayerCampaign
                     break;
 
                 case NetworkPacketType.WorldPartySnapshot:
-                    try
+                    if (IsWorldLoaded)
                     {
-                        MultiplayerCampaignRebuildLayer.MpcNetworkRuntime
-                            .ProcessNetworkPayload(
-                                message.Payload,
-                                true
+                        try
+                        {
+                            MultiplayerCampaignRebuildLayer.MpcNetworkRuntime
+                                .ProcessNetworkPayload(
+                                    message.Payload,
+                                    true
+                                );
+                        }
+                        catch (Exception ex)
+                        {
+                            HostConsole.WriteLine(
+                                "[!] World sync packet error: " +
+                                ex.Message
                             );
-                    }
-                    catch (Exception ex)
-                    {
-                        HostConsole.WriteLine(
-                            "[!] World sync packet error: " +
-                            ex.Message
-                        );
+                        }
                     }
                     break;
 
                 case NetworkPacketType.PartyRoster:
-                    MultiplayerCampaignRebuildLayer
-                        .MpcClientPartyRosterMirror
-                        .Enqueue(message.Payload);
+                    if (IsWorldLoaded)
+                    {
+                        MultiplayerCampaignRebuildLayer
+                            .MpcClientPartyRosterMirror
+                            .Enqueue(message.Payload);
+                    }
                     break;
 
                 case NetworkPacketType.WorldRelations:
-                    MultiplayerCampaignRebuildLayer
-                        .MpcClientWorldRelationsMirror
-                        .Enqueue(message.Payload);
+                    if (IsWorldLoaded)
+                    {
+                        MultiplayerCampaignRebuildLayer
+                            .MpcClientWorldRelationsMirror
+                            .Enqueue(message.Payload);
+                    }
                     break;
 
                 case NetworkPacketType.Error:
