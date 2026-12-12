@@ -370,6 +370,19 @@ namespace MultiplayerCampaign
 
             _host.Start();
 
+            if (!_host.IsRunning)
+            {
+                _host = null;
+                _hostRequested = false;
+                MultiplayerSessionState.Reset();
+
+                HostConsole.WriteLine(
+                    "[!] LAN host could not start. " +
+                    "Check whether TCP port 25565 is already in use."
+                );
+                return;
+            }
+
             HostConsole.WriteLine(
                 "[*] World session: " +
                 MultiplayerSessionId.Get()
