@@ -10217,6 +10217,12 @@ internal static class MpcHandshakeProtocolFix
                 if (__instance == null)
                     return false;
 
+                if (!string.IsNullOrWhiteSpace(__instance.PlayerId))
+                {
+                    __instance.SendError("Handshake has already completed.");
+                    return false;
+                }
+
                 string playerId;
                 string playerName;
 
@@ -10446,6 +10452,26 @@ internal static class MpcNetworkReconnectController
                 SetPropertyBackingField(client, "IsConnected", false);
             }
 
+            ResetDisconnectedSession(client);
+        }
+
+        private static void ResetDisconnectedSession(
+            MultiplayerNetworkClient client)
+        {
+            if (client != null)
+            {
+                SetField(client, "_connectionRunning", false);
+                SetField(client, "_worldReady", false);
+                SetField(client, "_worldLoaded", false);
+                SetPropertyBackingField(client, "IsConnected", false);
+            }
+
+            try { HandshakeState.Reset(); } catch { }
+            try { NetworkIdentityService.Reset(); } catch { }
+            try { MultiplayerSessionState.Reset(); } catch { }
+            try { MultiplayerSessionId.Reset(); } catch { }
+            try { WorldTransferService.Reset(); } catch { }
+            try { MultiplayerWorldTransfer.Clear(); } catch { }
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Disconnected); } catch { }
         }
 
@@ -10526,16 +10552,14 @@ internal static class MpcNetworkReconnectController
                         SetPropertyBackingField(client, "IsConnected", false);
                         SetField(client, "_connectionRunning", false);
 
-                        TcpClient current = GetField<TcpClient>(client, "_tcpClient");
-                        if (ReferenceEquals(current, socket))
-                        {
-                            SetField(client, "_stream", null);
-                            SetField(client, "_tcpClient", null);
-                            SetField(client, "_cts", null);
-                            ActiveCts = null;
-                        }
+                        SetField(client, "_worldReady", false);
+                        SetField(client, "_worldLoaded", false);
+                        SetField(client, "_stream", null);
+                        SetField(client, "_tcpClient", null);
+                        SetField(client, "_cts", null);
+                        ActiveCts = null;
 
-                        TrySetConnectionState(MultiplayerConnectionState.Disconnected);
+                        ResetDisconnectedSession(client);
                     }
                 }
 
