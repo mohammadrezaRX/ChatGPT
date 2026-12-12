@@ -412,7 +412,8 @@ namespace MultiplayerCampaign
             try
             {
                 if (!MultiplayerSessionState.IsClient) return true;
-                TaleWorlds.CampaignSystem.Party.MobileParty party = MultiplayerCampaignRebuildLayer.MpcClientParty.ActiveParty;
+                TaleWorlds.CampaignSystem.Party.MobileParty party =
+                    MultiplayerCampaignRebuildLayer.MpcClientParty.Ensure();
                 return MpcFinalOwnershipGuardV2.IsSafeClientParty(party);
             } catch { return false; }
         }
