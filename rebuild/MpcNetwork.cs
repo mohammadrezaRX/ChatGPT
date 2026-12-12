@@ -10249,7 +10249,7 @@ namespace MultiplayerCampaignRebuildLayer
         private static readonly Dictionary<string, int> PartyRosterHashes =
             new Dictionary<string, int>(StringComparer.Ordinal);
         private static long Revision;
-        private static double LastHostTimeMs;
+        private static long LastHostTicks;
         private static DateTime LastHostTimeUtc = DateTime.MinValue;
         private static int HostTimeSpeed = 1;
         private static int HostTimeMode;
@@ -10589,7 +10589,7 @@ namespace MultiplayerCampaignRebuildLayer
 
             // Authoritative time state.
             byte[] timePayload = MpcCodec.EncodeTime(
-                CampaignTime.Now.ElapsedMillisecondsUntilNow,
+                MpcCampaignTimeAccess.GetTicks(),
                 Campaign.Current.CampaignDt,
                 1,
                 (int)Campaign.Current.TimeControlMode,
@@ -10738,7 +10738,7 @@ namespace MultiplayerCampaignRebuildLayer
         {
             byte kind;
             PlayerSyncState state;
-            double timeMs;
+            long campaignTicks;
             float campaignDt;
             int speed;
             int mode;
@@ -10749,7 +10749,7 @@ namespace MultiplayerCampaignRebuildLayer
                 payload,
                 out kind,
                 out state,
-                out timeMs,
+                out campaignTicks,
                 out campaignDt,
                 out speed,
                 out mode,
@@ -10777,7 +10777,7 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (kind == MpcCodec.Time)
             {
-                LastHostTimeMs = timeMs;
+                LastHostTicks = campaignTicks;
                 LastHostTimeUtc = DateTime.UtcNow;
                 HostTimeSpeed = Math.Max(0, Math.Min(3, speed));
                 HostTimeMode = mode;
@@ -10801,41 +10801,36 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void ApplyHostClock(float dt)
         {
-            if (Campaign.Current == null || LastHostTimeUtc == DateTime.MinValue)
+            if (Campaign.Current == null ||
+                LastHostTimeUtc == DateTime.MinValue)
                 return;
 
             try
             {
-                double local = CampaignTime.Now.ElapsedMillisecondsUntilNow;
-                double host = LastHostTimeMs;
-                double elapsed = (DateTime.UtcNow - LastHostTimeUtc).TotalMilliseconds;
-                double predictedHost = host + Math.Max(0d, elapsed);
-                double drift = predictedHost - local;
+                /*
+                 * NativeCoop freezes local simulation and writes the
+                 * authoritative CampaignTime tracker value from the
+                 * host snapshot. This avoids two independent NPC
+                 * simulations and avoids lossy millisecond/double drift.
+                 */
+                Campaign.Current.TimeControlMode =
+                    (CampaignTimeControlMode)0;
 
-                if (Math.Abs(drift) > 1500d)
-                {
-                    Campaign.Current.SetTimeSpeed(3);
-                }
-                else if (Math.Abs(drift) > 250d)
-                {
-                    Campaign.Current.SetTimeSpeed(drift > 0d ? 2 : 0);
-                }
-                else
-                {
-                    Campaign.Current.SetTimeSpeed(HostTimeSpeed);
-                }
+                Campaign.Current.SetTimeControlModeLock(true);
 
-                try
+                if (!MpcCampaignTimeAccess.SetTicks(LastHostTicks))
                 {
-                    Campaign.Current.TimeControlMode =
-                        (CampaignTimeControlMode)HostTimeMode;
-                }
-                catch
-                {
+                    HostConsole.WriteLine(
+                        "[!] Could not apply the host's exact campaign ticks."
+                    );
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                HostConsole.WriteLine(
+                    "[!] Campaign time synchronization failed: " +
+                    ex.Message
+                );
             }
         }
 
@@ -10850,7 +10845,7 @@ namespace MultiplayerCampaignRebuildLayer
             MpcClientWorldRelationsMirror.Clear();
             MpcClientMapMotion.Clear();
             Revision = 0;
-            LastHostTimeMs = 0d;
+            LastHostTicks = 0L;
             LastHostTimeUtc = DateTime.MinValue;
             HostTimeSpeed = 1;
             HostTimeMode = 0;
