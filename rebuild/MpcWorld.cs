@@ -2641,6 +2641,10 @@ namespace MultiplayerCampaignRebuildLayer
             if (networkClient == null || !networkClient.IsConnected)
             {
                 Fail("The host disconnected before the campaign transfer finished.");
+                if (Campaign.Current != null)
+                {
+                    try { MBGameManager.EndGame(); } catch { }
+                }
                 return;
             }
 
