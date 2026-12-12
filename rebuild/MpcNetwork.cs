@@ -9478,16 +9478,12 @@ namespace MultiplayerCampaign
                 return;
             }
 
+            /*
+             * The active HostReadyPatch parses PlayerReadyPacket:
+             * client ID, display name, and timestamp.
+             */
             byte[] payload =
-                NetworkProtocol.CreatePayload(
-                    writer =>
-                    {
-                        writer.Write(
-                            LocalPlayerState
-                                .GetDisplayName()
-                        );
-                    }
-                );
+                PlayerReadyPacket.Build();
 
             Send(
                 NetworkPacketType.PlayerReady,
