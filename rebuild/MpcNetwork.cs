@@ -1625,18 +1625,44 @@ public static class MultiplayerSessionStartup
                 return true;
             }
 
-            return
+            bool loadStarted =
                 MultiplayerCampaignSubModule
                     .LoadClientCampaign();
+
+            if (!loadStarted)
+            {
+                MultiplayerCampaignSubModule
+                    .CancelClientRequest();
+
+                MultiplayerCampaignGameState
+                    .Reset();
+
+                MultiplayerSessionState
+                    .Reset();
+
+                MultiplayerConnectionStatus
+                    .Reset();
+            }
+
+            return loadStarted;
         }
         catch (Exception ex)
         {
+            MultiplayerCampaignSubModule
+                .CancelClientRequest();
+
             HostConsole.WriteLine(
                 "[!] Client startup error: " +
                 ex.Message
             );
 
             MultiplayerCampaignGameState
+                .Reset();
+
+            MultiplayerSessionState
+                .Reset();
+
+            MultiplayerConnectionStatus
                 .Reset();
 
             return false;
