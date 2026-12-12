@@ -2881,8 +2881,8 @@ internal static class PlayerReadyPacket
                 writer =>
                 {
                     writer.Write(
-                        LocalPlayerState
-                            .GetNetworkId()
+                        NetworkIdentityService
+                            .GetCurrentId()
                     );
 
                     writer.Write(
@@ -2982,6 +2982,27 @@ internal static class SessionHandshake
 {
     public static byte[] BuildHello()
     {
+        MultiplayerCampaignRebuildLayer.MpcSession
+            .SelectOrCreateIdentityFromCurrentPlayer();
+
+        string playerId =
+            MultiplayerCampaignRebuildLayer.MpcSession.Id;
+
+        string playerName =
+            MultiplayerCampaignRebuildLayer.MpcSession.Name;
+
+        if (string.IsNullOrWhiteSpace(playerId))
+        {
+            playerId =
+                LocalPlayerState.GetNetworkId();
+        }
+
+        if (string.IsNullOrWhiteSpace(playerName))
+        {
+            playerName =
+                LocalPlayerState.GetDisplayName();
+        }
+
         return
             NetworkProtocol.CreatePayload(
                 writer =>
@@ -2990,15 +3011,9 @@ internal static class SessionHandshake
                         NetworkProtocol.Version
                     );
 
-                    writer.Write(
-                        LocalPlayerState
-                            .GetNetworkId()
-                    );
+                    writer.Write(playerId);
 
-                    writer.Write(
-                        LocalPlayerState
-                            .GetDisplayName()
-                    );
+                    writer.Write(playerName);
                 }
             );
     }
@@ -3044,6 +3059,11 @@ internal static class SessionHandshake
                 if (
                     version !=
                     NetworkProtocol.Version)
+                {
+                    return false;
+                }
+
+                if (!NetworkStateValidator.IsValidPlayerId(requestedId))
                 {
                     return false;
                 }
@@ -9896,7 +9916,15 @@ namespace MultiplayerCampaignRebuildLayer
                 TargetY = target.Y,
                 BearingX = bearing.X,
                 BearingY = bearing.Y,
-                PartySize = Math.Max(1, Math.Min(10000, CampaignWorld.GetMainPartySize())),
+                PartySize = Math.Max(
+                    1,
+                    Math.Min(
+                        10000,
+                        party.MemberRoster != null
+                            ? party.MemberRoster.TotalManCount
+                            : 1
+                    )
+                ),
                 Moving = moving,
                 Active = true,
                 Sequence = sequence,
@@ -10102,8 +10130,10 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (kind == MpcCodec.Player && state != null)
             {
-                if (state.Id == MpcSession.Id ||
-                    state.Id == LocalPlayerState.GetNetworkId())
+                if (state.Id == LocalPlayerState.GetNetworkId() ||
+                    (fromHost &&
+                     !string.IsNullOrWhiteSpace(MpcSession.Id) &&
+                     state.Id == MpcSession.Id))
                     return true;
 
                 WorldRevisionState.AcceptPlayer(state);
@@ -10382,6 +10412,15 @@ internal static class MpcHandshakeProtocolFix
                 if (string.IsNullOrWhiteSpace(__instance.PlayerId))
                 {
                     __instance.SendError("Handshake required before ready.");
+                    return false;
+                }
+
+                if (!string.Equals(
+                    playerId,
+                    __instance.PlayerId,
+                    StringComparison.Ordinal))
+                {
+                    __instance.SendError("Player identity does not match the handshake.");
                     return false;
                 }
 
