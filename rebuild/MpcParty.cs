@@ -1644,3 +1644,432 @@ namespace MultiplayerCampaignRebuildLayer
         }
     }
 }
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    internal static class MpcClientWorldRelationsMirror
+    {
+        private static readonly ConcurrentQueue<MpcWorldRelationsData> Pending =
+            new ConcurrentQueue<MpcWorldRelationsData>();
+
+        private static MpcWorldRelationsData _latest;
+        private static long _lastRevision;
+
+        public static void Enqueue(byte[] payload)
+        {
+            MpcWorldRelationsData state;
+            if (MpcWorldRelationsCodec.TryDecode(payload, out state) && state != null)
+                Pending.Enqueue(state);
+        }
+
+        public static void Flush()
+        {
+            if (Campaign.Current == null)
+                return;
+
+            while (Pending.TryDequeue(out MpcWorldRelationsData next))
+            {
+                if (next != null && next.Revision >= _lastRevision)
+                {
+                    _latest = next;
+                    _lastRevision = next.Revision;
+                }
+            }
+
+            if (_latest == null)
+                return;
+
+            Apply(_latest);
+        }
+
+        private static void Apply(MpcWorldRelationsData state)
+        {
+            if (state == null || Campaign.Current == null)
+                return;
+
+            HashSet<string> fighting = new HashSet<string>(
+                state.Fighting,
+                StringComparer.Ordinal
+            );
+
+            ApplySieges(state.Sieges);
+            ApplyArmies(state.Armies, state.Attached);
+            ApplySettlementPresence(state.Inside);
+
+            /*
+             * Battles are deliberately not created here. Bannerlord's
+             * MapEvent and mission setup require the separate battle
+             * replication path. Keep the host's fighting IDs so local
+             * cleanup never finalizes the guest's own battle by mistake.
+             */
+        }
+
+        private static bool IsGuestMainParty(MobileParty party)
+        {
+            return party != null && party == MobileParty.MainParty;
+        }
+
+        private static bool IsGuestBesieger(Settlement settlement)
+        {
+            MobileParty main = MobileParty.MainParty;
+            return main != null &&
+                (main.CurrentSettlement == settlement ||
+                 main.BesiegedSettlement == settlement);
+        }
+
+        private static MobileParty FindParty(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return null;
+
+            foreach (MobileParty party in MobileParty.All)
+            {
+                if (party != null &&
+                    string.Equals(party.StringId, id, StringComparison.Ordinal))
+                    return party;
+            }
+
+            return null;
+        }
+
+        private static Dictionary<string, MpcPartyGroupData> IndexGroups(
+            List<MpcPartyGroupData> groups)
+        {
+            Dictionary<string, MpcPartyGroupData> result =
+                new Dictionary<string, MpcPartyGroupData>(StringComparer.Ordinal);
+
+            if (groups == null)
+                return result;
+
+            for (int i = 0; i < groups.Count; i++)
+            {
+                MpcPartyGroupData group = groups[i];
+                if (group != null && !string.IsNullOrWhiteSpace(group.Key))
+                    result[group.Key] = group;
+            }
+
+            return result;
+        }
+
+        private static void ApplySieges(List<MpcPartyGroupData> desiredSieges)
+        {
+            Dictionary<string, MpcPartyGroupData> desired =
+                IndexGroups(desiredSieges);
+
+            foreach (Settlement settlement in Settlement.All)
+            {
+                if (settlement == null || IsGuestBesieger(settlement))
+                    continue;
+
+                SiegeEvent currentSiege = settlement.SiegeEvent;
+                MpcPartyGroupData group;
+                bool shouldHaveSiege =
+                    desired.TryGetValue(settlement.StringId, out group);
+
+                if (currentSiege != null && !shouldHaveSiege)
+                {
+                    try
+                    {
+                        List<MobileParty> affected = new List<MobileParty>();
+                        foreach (MobileParty party in MobileParty.All)
+                        {
+                            if (party != null &&
+                                party.BesiegedSettlement == settlement)
+                                affected.Add(party);
+                        }
+
+                        currentSiege.FinalizeSiegeEvent();
+
+                        for (int i = 0; i < affected.Count; i++)
+                        {
+                            MobileParty party = affected[i];
+                            if (party != null && party.IsActive)
+                            {
+                                party.BesiegerCamp = null;
+                                Redraw(party);
+                            }
+                        }
+
+                        if (settlement.Party != null)
+                            settlement.Party.SetVisualAsDirty();
+                    }
+                    catch (Exception ex)
+                    {
+                        HostConsole.WriteLine("[!] Could not end mirrored siege at " +
+                            settlement.StringId + ": " + ex.Message);
+                    }
+
+                    continue;
+                }
+
+                if (!shouldHaveSiege || group == null ||
+                    group.Parties.Count == 0)
+                    continue;
+
+                List<MobileParty> besiegers = new List<MobileParty>();
+                for (int i = 0; i < group.Parties.Count; i++)
+                {
+                    MobileParty party = FindParty(group.Parties[i]);
+                    if (party != null && party.IsActive &&
+                        !IsGuestMainParty(party))
+                        besiegers.Add(party);
+                }
+
+                if (besiegers.Count == 0)
+                    continue;
+
+                try
+                {
+                    if (settlement.SiegeEvent == null)
+                    {
+                        MobileParty leader = besiegers[0];
+                        if (leader.BesiegerCamp != null)
+                            leader.BesiegerCamp = null;
+
+                        Campaign.Current.SiegeEventManager.StartSiegeEvent(
+                            settlement,
+                            leader
+                        );
+
+                        Redraw(leader);
+                        if (settlement.Party != null)
+                            settlement.Party.SetVisualAsDirty();
+                    }
+
+                    SiegeEvent activeSiege = settlement.SiegeEvent;
+                    if (activeSiege == null)
+                        continue;
+
+                    for (int i = 0; i < besiegers.Count; i++)
+                    {
+                        MobileParty party = besiegers[i];
+                        if (party.BesiegedSettlement != settlement)
+                        {
+                            party.BesiegerCamp = activeSiege.BesiegerCamp;
+                            Redraw(party);
+                        }
+                    }
+
+                    HashSet<string> keep =
+                        new HashSet<string>(group.Parties, StringComparer.Ordinal);
+
+                    foreach (MobileParty party in MobileParty.All)
+                    {
+                        if (party == null || party.BesiegedSettlement != settlement ||
+                            keep.Contains(party.StringId))
+                            continue;
+
+                        party.BesiegerCamp = null;
+                        Redraw(party);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    HostConsole.WriteLine("[!] Could not apply mirrored siege at " +
+                        settlement.StringId + ": " + ex.Message);
+                }
+            }
+        }
+
+        private static void ApplyArmies(
+            List<MpcPartyGroupData> desiredArmies,
+            List<MpcPartyGroupData> desiredAttached)
+        {
+            Dictionary<string, MpcPartyGroupData> armies =
+                IndexGroups(desiredArmies);
+            Dictionary<string, MpcPartyGroupData> attached =
+                IndexGroups(desiredAttached);
+
+            MobileParty guestMainParty = MobileParty.MainParty;
+
+            HashSet<Army> existingArmies = new HashSet<Army>();
+            foreach (MobileParty party in MobileParty.All)
+            {
+                if (party != null && party.Army != null)
+                    existingArmies.Add(party.Army);
+            }
+
+            foreach (Army army in existingArmies)
+            {
+                if (army == null || army == (guestMainParty != null ? guestMainParty.Army : null))
+                    continue;
+
+                MobileParty leader = army.LeaderParty;
+                if (leader == null || !armies.ContainsKey(leader.StringId))
+                {
+                    try
+                    {
+                        List<MobileParty> members = new List<MobileParty>();
+                        foreach (MobileParty party in army.Parties)
+                            if (party != null)
+                                members.Add(party);
+
+                        DisbandArmyAction.ApplyByUnknownReason(army);
+
+                        for (int i = 0; i < members.Count; i++)
+                            Redraw(members[i]);
+                    }
+                    catch (Exception ex)
+                    {
+                        HostConsole.WriteLine("[!] Could not disband stale mirrored army: " +
+                            ex.Message);
+                    }
+                }
+            }
+
+            foreach (KeyValuePair<string, MpcPartyGroupData> item in armies)
+            {
+                MobileParty leader = FindParty(item.Key);
+                if (leader == null || !leader.IsActive ||
+                    IsGuestMainParty(leader))
+                    continue;
+
+                Army army = leader.Army;
+                if (army == null || army.LeaderParty != leader)
+                {
+                    Kingdom kingdom = leader.ActualClan != null
+                        ? leader.ActualClan.Kingdom
+                        : null;
+
+                    if (kingdom == null)
+                        continue;
+
+                    try
+                    {
+                        army = new Army(kingdom, leader, (ArmyTypes)0);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                }
+
+                MpcPartyGroupData attachedGroup;
+                HashSet<string> attachedIds = new HashSet<string>(
+                    attached.TryGetValue(item.Key, out attachedGroup)
+                        ? attachedGroup.Parties
+                        : new List<string>(),
+                    StringComparer.Ordinal
+                );
+
+                for (int i = 0; i < item.Value.Parties.Count; i++)
+                {
+                    MobileParty member = FindParty(item.Value.Parties[i]);
+                    if (member == null || !member.IsActive ||
+                        IsGuestMainParty(member) ||
+                        member == leader)
+                        continue;
+
+                    try
+                    {
+                        if (member.Army != army)
+                            member.Army = army;
+
+                        MobileParty desiredAttachment =
+                            attachedIds.Contains(member.StringId) ? leader : null;
+
+                        if (member.AttachedTo != desiredAttachment)
+                            member.AttachedTo = desiredAttachment;
+
+                        Redraw(member);
+                    }
+                    catch (Exception ex)
+                    {
+                        HostConsole.WriteLine("[!] Could not mirror army member " +
+                            member.StringId + ": " + ex.Message);
+                    }
+                }
+
+                Redraw(leader);
+            }
+        }
+
+        private static void ApplySettlementPresence(
+            List<MpcPartyGroupData> desiredInside)
+        {
+            Dictionary<string, string> desired =
+                new Dictionary<string, string>(StringComparer.Ordinal);
+
+            if (desiredInside != null)
+            {
+                for (int i = 0; i < desiredInside.Count; i++)
+                {
+                    MpcPartyGroupData group = desiredInside[i];
+                    if (group == null)
+                        continue;
+
+                    for (int j = 0; j < group.Parties.Count; j++)
+                        desired[group.Parties[j]] = group.Key;
+                }
+            }
+
+            foreach (MobileParty party in MobileParty.All)
+            {
+                if (party == null || !party.IsActive ||
+                    IsGuestMainParty(party) ||
+                    party.IsGarrison || party.IsMilitia ||
+                    party.MapEvent != null)
+                    continue;
+
+                string settlementId;
+                Settlement target = null;
+
+                if (desired.TryGetValue(party.StringId, out settlementId))
+                {
+                    foreach (Settlement settlement in Settlement.All)
+                    {
+                        if (settlement != null &&
+                            string.Equals(
+                                settlement.StringId,
+                                settlementId,
+                                StringComparison.Ordinal))
+                        {
+                            target = settlement;
+                            break;
+                        }
+                    }
+                }
+
+                if (party.CurrentSettlement == target)
+                    continue;
+
+                try
+                {
+                    party.CurrentSettlement = target;
+                    Redraw(party);
+                }
+                catch (Exception ex)
+                {
+                    HostConsole.WriteLine("[!] Could not mirror settlement presence for " +
+                        party.StringId + ": " + ex.Message);
+                }
+            }
+        }
+
+        private static void Redraw(MobileParty party)
+        {
+            if (party == null)
+                return;
+
+            try
+            {
+                if (party.Party != null)
+                    party.Party.SetVisualAsDirty();
+            }
+            catch
+            {
+            }
+        }
+
+        public static void Clear()
+        {
+            while (Pending.TryDequeue(out _))
+            {
+            }
+
+            _latest = null;
+            _lastRevision = 0;
+        }
+    }
+}
