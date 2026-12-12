@@ -7536,7 +7536,8 @@ public sealed class MultiplayerCampaignHost
         }
 
         if (
-            sender.PlayerId == null)
+            string.IsNullOrWhiteSpace(sender.PlayerId) ||
+            !sender.Ready)
         {
             return;
         }
@@ -7627,6 +7628,21 @@ public sealed class MultiplayerCampaignHost
 
                 sender.PlayerName =
                     playerName;
+
+                /*
+                 * The host is also a local player in this session.
+                 * Feed the remote guest state into the host's own
+                 * game-thread queue, not only to the network clients.
+                 */
+                RemotePlayerManager.ReceiveSessionInternal(
+                    playerId,
+                    playerName,
+                    new CampaignVec2(
+                        new Vec2(x, y),
+                        true
+                    ),
+                    partySize
+                );
 
                 BroadcastSnapshot(
                     sender
