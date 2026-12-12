@@ -102,6 +102,10 @@ namespace MultiplayerCampaign
         {
             base.OnApplicationTick(dt);
 
+            // Drain disconnect work on the game thread. The TCP task only
+            // raises the request; Bannerlord game-state APIs stay on this thread.
+            MpcNetworkReconnectController.ProcessPendingClientExit();
+
             /*
              * The transferred campaign must survive the old Campaign
              * being closed. This loader therefore advances from the
