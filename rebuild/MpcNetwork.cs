@@ -7222,6 +7222,14 @@ public sealed class MultiplayerCampaignHost
 
     private const int Port = 25565;
 
+    public bool IsRunning
+    {
+        get
+        {
+            return _running;
+        }
+    }
+
     public MultiplayerCampaignHost(
         string hostName)
     {
