@@ -914,7 +914,7 @@ namespace MultiplayerCampaign
 {
     internal static class MpcPlayerPortraits
     {
-        private static SandBox.GauntletUI.Map.GauntletLayer _layer;
+        private static TaleWorlds.Engine.GauntletUI.GauntletLayer _layer;
         private static MpcPlayerPortraitsVM _view;
         private static bool _broken;
 
@@ -970,7 +970,7 @@ namespace MultiplayerCampaign
                     mapScreen == null ? null :
                     mapScreen.GetMapView<SandBox.GauntletUI.Map.GauntletMapBasicView>();
 
-                SandBox.GauntletUI.Map.GauntletLayer layer =
+                TaleWorlds.Engine.GauntletUI.GauntletLayer layer =
                     mapView == null ? null : mapView.GauntletNameplateLayer;
 
                 if (layer == null)
