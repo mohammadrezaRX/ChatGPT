@@ -48,6 +48,14 @@ jobs:
             throw 'Campaign end cleanup must respect an in-progress transferred-world lifecycle.'
           }
 
+          $campaign = Get-Content 'rebuild/MpcCampaign.cs' -Raw
+          foreach ($obsolete in @('MultiplayerCampaignBehaviorV2', 'MultiplayerCampaignFinalBehavior', 'MultiplayerCampaignFinalSubModule')) {
+            if ($campaign.Contains($obsolete)) { throw "Unregistered legacy type remains: $obsolete" }
+          }
+          if ($patches.Contains('[HarmonyPatch(typeof(MultiplayerCampaignBehavior), "OnCampaignTick")]')) {
+            throw 'Orphan Harmony OnCampaignTick patch attribute remains.'
+          }
+
       - name: Verify .NET
         run: dotnet --info
 

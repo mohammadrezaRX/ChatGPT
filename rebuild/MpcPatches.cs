@@ -337,70 +337,6 @@ internal static class FinalNetworkClientPatch
 
 
 
-// ============================================================
-// CAMPAIGN BEHAVIOR SAFE PATCH
-// ============================================================
-
-internal static class CampaignBehaviorSafePatch
-{
-    private static bool _started;
-
-    private static readonly object Sync =
-        new object();
-
-    public static void Start()
-    {
-        lock (Sync)
-        {
-            if (_started)
-            {
-                return;
-            }
-
-            _started =
-                true;
-        }
-
-        FinalCampaignBehaviorBridge
-            .Tick(
-                0f
-            );
-    }
-
-    public static void Tick(
-        float dt)
-    {
-        if (
-            Campaign.Current == null)
-        {
-            return;
-        }
-
-        FinalErrorGuard.Execute(
-            () =>
-            {
-                FinalCampaignNetworkController
-                    .Update(
-                        dt
-                    );
-            }
-        );
-    }
-
-    public static void Stop()
-    {
-        lock (Sync)
-        {
-            _started =
-                false;
-        }
-
-        FinalCampaignNetworkController
-            .Shutdown();
-    }
-}
-
-
 namespace MultiplayerCampaign
 {
 
@@ -608,9 +544,6 @@ namespace MultiplayerCampaignRebuildLayer
                 return true;
             }
         }
-
-        [HarmonyPatch(typeof(MultiplayerCampaignBehavior), "OnCampaignTick")]
-        
 
         [HarmonyPatch(typeof(MultiplayerCampaignSubModule), "OnGameEnd")]
         private static class GameEndPatch
