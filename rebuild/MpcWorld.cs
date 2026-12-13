@@ -1703,6 +1703,15 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _lastError;
         private static bool _endGameRequested;
 
+        internal static bool IsTransferPending
+        {
+            get
+            {
+                lock (Sync)
+                    return _phase != LoadPhase.Idle;
+            }
+        }
+
         private static string BuildSavePath(string saveName)
         {
             if (string.IsNullOrWhiteSpace(saveName))
@@ -1905,6 +1914,20 @@ namespace MultiplayerCampaignRebuildLayer
                     LoadResult result = MBSaveLoad.LoadSaveGameData(clientSaveName);
                     if (result == null || !result.Successful)
                         throw new InvalidOperationException("The transferred host campaign save could not be loaded.");
+
+                    // This load is initiated from the MPC Gauntlet screen. Remove that
+                    // overlay first; starting a Sandbox campaign while the custom menu
+                    // screen remains on top can make the game-state transition fall back
+                    // to the native Main Menu.
+                    try
+                    {
+                        ScreenManager.PopScreen();
+                        HostConsole.WriteLine("[*] Closed the Multiplayer Campaign screen before starting the host save.");
+                    }
+                    catch (Exception screenError)
+                    {
+                        HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError.Message);
+                    }
 
                     MBSaveLoad.OnStartGame(result);
                     lock (Sync)
@@ -2119,6 +2142,51 @@ namespace MultiplayerCampaignRebuildLayer
             }
             catch
             {
+            }
+        }
+    }
+
+    // The launcher "Continue" path can fire again when StartNewGame changes
+    // the state stack. During an MPC transfer, mark that auto-continue attempt
+    // as already handled so it cannot start a second, competing save load.
+    [HarmonyPatch]
+    internal static class MpcSuppressNativeContinueDuringTransferPatch
+    {
+        private static MethodBase TargetMethod()
+        {
+            Type viewSubModule = AccessTools.TypeByName("SandBox.View.SandBoxViewSubModule");
+            return viewSubModule == null
+                ? null
+                : AccessTools.Method(viewSubModule, "OnInitialState");
+        }
+
+        private static void Prefix(object __instance)
+        {
+            if (__instance == null || !MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            try
+            {
+                FieldInfo latestSaveLoaded = AccessTools.Field(
+                    __instance.GetType(),
+                    "_latestSaveLoaded"
+                );
+
+                if (latestSaveLoaded == null ||
+                    latestSaveLoaded.FieldType != typeof(bool) ||
+                    (bool)latestSaveLoaded.GetValue(__instance))
+                    return;
+
+                latestSaveLoaded.SetValue(__instance, true);
+                HostConsole.WriteLine(
+                    "[*] Suppressed Sandbox auto-Continue while the Multiplayer Campaign save is loading."
+                );
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] Could not guard Sandbox auto-Continue: " + ex.Message
+                );
             }
         }
     }
