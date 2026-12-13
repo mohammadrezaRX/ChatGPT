@@ -627,6 +627,40 @@ internal static class MpcNativeCharacterCreationFix
             }
         }
 
+        internal static Type FindCharacterCreationStateType()
+        {
+            Type type = AccessTools.TypeByName("CharacterCreationState");
+            if (type != null) return type;
+
+            string[] names =
+            {
+                "TaleWorlds.CampaignSystem.CharacterCreationContent.CharacterCreationState",
+                "TaleWorlds.CampaignSystem.CharacterCreationState",
+                "TaleWorlds.CampaignSystem.CharacterCreation.CharacterCreationState"
+            };
+
+            for (int i = 0; i < names.Length; i++)
+            {
+                type = AccessTools.TypeByName(names[i]);
+                if (type != null) return type;
+            }
+
+            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (int i = 0; i < assemblies.Length; i++)
+            {
+                try
+                {
+                    Type[] types = assemblies[i].GetTypes();
+                    for (int j = 0; j < types.Length; j++)
+                        if (types[j] != null && types[j].Name == "CharacterCreationState")
+                            return types[j];
+                }
+                catch { }
+            }
+
+            return null;
+        }
+
         public static void MarkProfileSaved(string status)
         {
             lock (Sync)
