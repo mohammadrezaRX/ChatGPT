@@ -485,6 +485,7 @@ internal static class MpcNativeCharacterCreationFix
         private static bool _profileActive;
         private static bool _exitPending;
         private static bool _waitingForMenu;
+        private static bool _creatorStateOpened;
         private static int _menuWaitTicks;
         private static DateTime _requestUtc;
         private static string _returnStatus = "";
@@ -510,8 +511,20 @@ internal static class MpcNativeCharacterCreationFix
                 _profileActive = true;
                 _exitPending = false;
                 _waitingForMenu = false;
+                _creatorStateOpened = false;
                 _requestUtc = DateTime.UtcNow;
                 _returnStatus = "";
+            }
+        }
+
+        public static bool TryMarkCreatorStateOpened()
+        {
+            lock (Sync)
+            {
+                if (!_profileActive || _creatorStateOpened)
+                    return false;
+                _creatorStateOpened = true;
+                return true;
             }
         }
 
@@ -573,12 +586,13 @@ internal static class MpcNativeCharacterCreationFix
                     if (Campaign.Current != null)
                         throw new InvalidOperationException("Exit the current campaign before creating a local MPC character.");
 
-                    // This is the same entry path used by Bannerlord's own Sandbox new-campaign flow.
+                    // The native CharacterCreationManager requires Bannerlord's campaign behaviors.
+                    // This short-lived Sandbox context is never saved or used as a playable campaign.
                     ScreenManager.PopScreen();
                     MBGameManager.StartNewGame(
                         new SandBoxGameManager(() => new Campaign(CampaignGameMode.Campaign)));
 
-                    HostConsole.WriteLine("[*] Started a temporary Sandbox campaign for native character creation.");
+                    HostConsole.WriteLine("[*] Bootstrapped the temporary Sandbox context for native character creation.");
                 }
                 catch (Exception ex)
                 {
@@ -684,6 +698,36 @@ internal static class MpcNativeCharacterCreationFix
                 _profileActive = false;
                 _exitPending = true;
                 _returnStatus = status ?? "CHARACTER SAVE FAILED";
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(SandBoxGameManager), "OnLoadFinished")]
+    internal static class MpcSkipCharacterCreationIntroPatch
+    {
+        private static void Postfix(SandBoxGameManager __instance)
+        {
+            if (__instance == null || !MpcNativeCharacterCreationFix.TryMarkCreatorStateOpened())
+                return;
+
+            try
+            {
+                MethodInfo launch = AccessTools.Method(
+                    typeof(SandBoxGameManager),
+                    "LaunchSandboxCharacterCreation"
+                );
+                if (launch == null)
+                    throw new MissingMethodException("Sandbox character-creation entry point was not found.");
+
+                // Bannerlord's native character creator is campaign-behavior driven.
+                // Keep its temporary Sandbox context, but replace the normal intro-video/story route
+                // with the character-creation state before a frame of the intro is shown.
+                launch.Invoke(__instance, null);
+                HostConsole.WriteLine("[*] Opened native Character Creator directly; skipped campaign intro/story presentation.");
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine("[!] Could not jump directly to native Character Creator: " + ex);
             }
         }
     }
@@ -813,11 +857,16 @@ internal static class MpcNativeCharacterCreationFix
             string civilianEquipment = hero.CivilianEquipment == null
                 ? "" : hero.CivilianEquipment.CalculateEquipmentCode();
 
+            string clanName = hero.Clan != null && hero.Clan.Name != null
+                ? hero.Clan.Name.ToString()
+                : (name ?? "Player") + "'s Clan";
+
             using (MemoryStream memory = new MemoryStream())
             using (System.IO.BinaryWriter writer = new System.IO.BinaryWriter(memory, Encoding.UTF8, true))
             {
-                writer.Write(2);
+                writer.Write(3);
                 writer.Write(name ?? "Player");
+                writer.Write(clanName);
                 writer.Write(culture == null ? "" : culture.StringId);
                 writer.Write(startingAge);
                 writer.Write(hero.IsFemale);
