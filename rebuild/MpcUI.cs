@@ -486,9 +486,29 @@ internal static class MpcNativeCharacterCreationFix
         private static bool _exitPending;
         private static bool _waitingForMenu;
         private static bool _creatorStateOpened;
-        private static int _menuWaitTicks;
+        private static float _menuStableSeconds;
         private static DateTime _requestUtc;
         private static string _returnStatus = "";
+
+        internal static bool IsAtStableMainMenu()
+        {
+            try
+            {
+                if (Game.Current != null)
+                    return false;
+
+                MBGameManager manager = MBGameManager.Current;
+                if (manager != null && manager.IsEnding)
+                    return false;
+
+                GameStateManager stateManager = GameStateManager.Current;
+                return stateManager != null && stateManager.ActiveState is InitialState;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public static bool IsProfileCreationActive
         {
@@ -538,7 +558,7 @@ internal static class MpcNativeCharacterCreationFix
             }
         }
 
-        public static void Tick()
+        public static void Tick(float dt)
         {
             bool shouldStart = false;
             bool shouldExit = false;
@@ -568,13 +588,21 @@ internal static class MpcNativeCharacterCreationFix
                     shouldExit = true;
                 }
 
-                if (_waitingForMenu && Campaign.Current == null)
+                if (_waitingForMenu)
                 {
-                    _menuWaitTicks++;
-                    if (_menuWaitTicks >= 4)
+                    if (IsAtStableMainMenu())
                     {
-                        _waitingForMenu = false;
-                        shouldReturn = true;
+                        _menuStableSeconds += Math.Max(0f, Math.Min(0.5f, dt));
+                        if (_menuStableSeconds >= 1.0f)
+                        {
+                            _waitingForMenu = false;
+                            _menuStableSeconds = 0f;
+                            shouldReturn = true;
+                        }
+                    }
+                    else
+                    {
+                        _menuStableSeconds = 0f;
                     }
                 }
             }
@@ -602,7 +630,7 @@ internal static class MpcNativeCharacterCreationFix
                         _profileActive = false;
                         _returnStatus = "COULD NOT START CHARACTER CREATION: " + ex.Message;
                         _waitingForMenu = true;
-                        _menuWaitTicks = 0;
+                        _menuStableSeconds = 0f;
                     }
                     HostConsole.WriteLine("[!] Character creator startup failed: " + ex);
                 }
@@ -617,7 +645,7 @@ internal static class MpcNativeCharacterCreationFix
                     {
                         _opening = false;
                         _waitingForMenu = true;
-                        _menuWaitTicks = 0;
+                        _menuStableSeconds = 0f;
                     }
                     HostConsole.WriteLine("[*] Temporary character-creation campaign closed.");
                 }
