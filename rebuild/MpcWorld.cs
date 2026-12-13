@@ -1930,6 +1930,11 @@ namespace MultiplayerCampaignRebuildLayer
                     _returnedToMenuStableSeconds = 0f;
                     _returnedToMenuReported = false;
                     MpcSandboxLoadDiagnostics.Reset();
+                    MpcSandboxLoadDiagnostics.Record(
+                        "TRANSFER: BeginLoad accepted. SaveBytes=" + saveBytes.Length +
+                        ", Hero=" + heroId + ", Clan=" + clanId + ", Party=" + partyId +
+                        ", InitialPhase=" + _phase
+                    );
 
                     MultiplayerCampaignSubModule.BeginTransferredWorldLoad();
                 }
@@ -2052,7 +2057,9 @@ namespace MultiplayerCampaignRebuildLayer
                         HostConsole.WriteLine(
                             "[*] Requesting asynchronous campaign shutdown; waiting for the game manager to finish..."
                         );
+                        MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBGameManager.EndGame for source campaign.");
                         MBGameManager.EndGame();
+                        MpcSandboxLoadDiagnostics.Record("TRANSFER: MBGameManager.EndGame returned.");
                     }
 
                     if (MpcNativeCharacterCreationFix.IsAtStableMainMenu())
@@ -2102,9 +2109,11 @@ namespace MultiplayerCampaignRebuildLayer
                     if (string.IsNullOrWhiteSpace(clientSaveName))
                         throw new InvalidOperationException("The received campaign save name is missing.");
 
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBSaveLoad.LoadSaveGameData for " + clientSaveName + ".");
                     LoadResult result = MBSaveLoad.LoadSaveGameData(clientSaveName);
                     if (result == null || !result.Successful)
                         throw new InvalidOperationException("The transferred host campaign save could not be loaded.");
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: LoadSaveGameData succeeded. ResultType=" + result.GetType().FullName);
 
                     // This load is initiated from the MPC Gauntlet screen. Remove that
                     // overlay first; starting a Sandbox campaign while the custom menu
@@ -2120,7 +2129,9 @@ namespace MultiplayerCampaignRebuildLayer
                         HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError.Message);
                     }
 
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBSaveLoad.OnStartGame.");
                     MBSaveLoad.OnStartGame(result);
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: MBSaveLoad.OnStartGame returned.");
                     lock (Sync)
                     {
                         _phase = LoadPhase.WaitingForCampaign;
@@ -2131,7 +2142,11 @@ namespace MultiplayerCampaignRebuildLayer
                     }
 
                     HostConsole.WriteLine("[*] Starting the received host campaign...");
-                    MBGameManager.StartNewGame(new SandBoxGameManager(result));
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Constructing SandBoxGameManager.");
+                    SandBoxGameManager sandboxManager = new SandBoxGameManager(result);
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: SandBoxGameManager constructed. Calling MBGameManager.StartNewGame.");
+                    MBGameManager.StartNewGame(sandboxManager);
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: MBGameManager.StartNewGame returned.");
                 }
                 catch (Exception ex)
                 {
@@ -2200,6 +2215,7 @@ namespace MultiplayerCampaignRebuildLayer
                 partyId = _partyId;
             }
 
+            MpcSandboxLoadDiagnostics.Record("BIND: Looking up guest Hero and Clan.");
             Hero hero = Hero.Find(heroId);
             Clan clan = Clan.FindFirst(c => c != null && c.StringId == clanId);
             MobileParty party = null;
@@ -2254,8 +2270,11 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 // A transferred hero can be present in the save while still carrying a non-active state.
                 // Match NativeCoop: activate it before switching the local player-character pointer.
+                MpcSandboxLoadDiagnostics.Record("BIND: Calling ActivateHero for " + hero.StringId + ".");
                 MpcHostPlayerEntityFactory.ActivateHero(hero);
+                MpcSandboxLoadDiagnostics.Record("BIND: ActivateHero returned. Calling ChangePlayerCharacterAction.Apply.");
                 ChangePlayerCharacterAction.Apply(hero);
+                MpcSandboxLoadDiagnostics.Record("BIND: ChangePlayerCharacterAction.Apply returned.");
 
                 // ChangePlayerCharacterAction can adjust the faction during rebinding.
                 // The saved guest clan remains the authoritative identity.
@@ -2360,6 +2379,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _endGameRequested = false;
             }
 
+            MpcSandboxLoadDiagnostics.Record("TRANSFER: Failed in phase " + failedPhase + ": " + message);
             HostConsole.WriteLine("[!] Transfer failed in phase " + failedPhase + ": " + message);
             try
             {
@@ -2554,6 +2574,7 @@ namespace MultiplayerCampaignRebuildLayer
             }
 
             HostConsole.WriteLine("[LOAD TRACE] Sandbox loading entered: " + step);
+            Record("SANDBOX: Entered loading step: " + step);
         }
 
         private static void Postfix(object[] __args)
@@ -2578,6 +2599,7 @@ namespace MultiplayerCampaignRebuildLayer
             }
 
             HostConsole.WriteLine("[LOAD TRACE] Sandbox loading transition: " + transition);
+            Record("SANDBOX: Transition: " + transition);
         }
 
         private static Exception Finalizer(Exception __exception, object[] __args)
@@ -2591,6 +2613,7 @@ namespace MultiplayerCampaignRebuildLayer
                     "[!] [LOAD TRACE] Exception in Sandbox loading step " +
                     step + ": " + __exception
                 );
+                Record("SANDBOX: Exception in loading step " + step + ": " + __exception);
             }
 
             return __exception;
@@ -2605,6 +2628,7 @@ namespace MultiplayerCampaignRebuildLayer
             if (!MpcClientCampaignTransfer.IsTransferPending)
                 return;
 
+            Record("SANDBOX: SandBoxGameManager.OnLoadFinished entered.");
             HostConsole.WriteLine(
                 "[LOAD TRACE] SandBoxGameManager.OnLoadFinished entered. Campaign=" +
                 (Campaign.Current != null) +
@@ -2632,6 +2656,11 @@ namespace MultiplayerCampaignRebuildLayer
                 activeState = "state-read-error:" + ex.GetType().Name;
             }
 
+            Record(
+                "SANDBOX: OnLoadFinished completed. Campaign=" + (Campaign.Current != null) +
+                ", MainHero=" + (Hero.MainHero != null) + ", MainParty=" + (MobileParty.MainParty != null) +
+                ", ActiveState=" + activeState
+            );
             HostConsole.WriteLine(
                 "[LOAD TRACE] SandBoxGameManager.OnLoadFinished completed. Campaign=" +
                 (Campaign.Current != null) +
@@ -2649,6 +2678,7 @@ namespace MultiplayerCampaignRebuildLayer
                     "[!] [LOAD TRACE] Exception in SandBoxGameManager.OnLoadFinished: " +
                     __exception
                 );
+                Record("SANDBOX: Exception in OnLoadFinished: " + __exception);
             }
 
             return __exception;
