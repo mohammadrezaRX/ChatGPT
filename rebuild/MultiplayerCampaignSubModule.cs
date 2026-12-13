@@ -104,23 +104,56 @@ namespace MultiplayerCampaign
         {
             base.OnApplicationTick(dt);
 
-            // The local MPC profile creator runs outside the multiplayer Campaign tick.
-            MpcNativeCharacterCreationFix.Tick(dt);
+            // This submodule is the single owner of client networking and campaign-transfer ticks.
+            RunApplicationStep("Character-creation tick", () => MpcNativeCharacterCreationFix.Tick(dt));
+            RunApplicationStep(
+                "Pending client-exit tick",
+                () => MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit()
+            );
 
-            // Keep game-state changes and network-message dispatch on Bannerlord's game thread.
-            MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
+            RunApplicationStep(
+                "Network receive tick",
+                () =>
+                {
+                    MultiplayerNetworkClient networkClient = MultiplayerNetworkClient.Instance;
+                    if (networkClient != null)
+                        networkClient.Update();
+                }
+            );
 
-            // Receive the host's save while the client is still at the main menu.
-            MultiplayerNetworkClient networkClient = MultiplayerNetworkClient.Instance;
-            if (networkClient != null)
-                networkClient.Update();
+            // Advance transfer state on the game thread, including while there is no Campaign.
+            RunApplicationStep(
+                "Client campaign-transfer tick",
+                () => MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.Tick(dt)
+            );
 
-            // The transfer loader advances even when no Campaign exists yet.
-            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.Tick(dt);
+            // Do not touch the previous or partially loaded Campaign while it is being replaced.
+            if (Campaign.Current != null &&
+                !MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsTransferPending)
+            {
+                RunApplicationStep(
+                    "Campaign network-runtime tick",
+                    () => MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.Tick(dt)
+                );
+            }
+        }
 
-            // Guest time is frozen locally, so synchronization must not depend on Campaign.Tick.
-            if (Campaign.Current != null)
-                MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.Tick(dt);
+        private static void RunApplicationStep(string stage, Action action)
+        {
+            if (action == null)
+                return;
+
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] " + stage + " failed without aborting the game:" +
+                    Environment.NewLine + ex
+                );
+            }
         }
 
         protected override void OnGameStart(
