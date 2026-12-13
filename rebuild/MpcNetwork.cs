@@ -2948,8 +2948,6 @@ internal static class PlayerReadyPacket
 
 internal static class SessionHandshake
 {
-internal static class SessionHandshake
-{
     private const int MaximumCharacterProfileLength = 512 * 1024;
 
     public static byte[] BuildHello()
