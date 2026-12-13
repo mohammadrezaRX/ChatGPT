@@ -445,6 +445,9 @@ namespace MultiplayerCampaign
                 .Instance
                 .Disconnect();
 
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                .MarkTransferredSessionEnded();
+
             base.OnGameEnd(game);
         }
 
@@ -452,7 +455,7 @@ namespace MultiplayerCampaign
         {
             bool preserveTransferredSession =
                 MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
-                    .ShouldPreserveConnectionOnGameEnd(Game.Current) ||
+                    .ShouldPreserveConnectionOnSubModuleUnload() ||
                 _loadingTransferredWorld;
 
             if (!preserveTransferredSession)
@@ -460,6 +463,8 @@ namespace MultiplayerCampaign
                 RemotePlayerManager.Clear();
                 StopHost();
                 MultiplayerNetworkClient.Instance.Disconnect();
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                    .MarkTransferredSessionEnded();
             }
 
             _clientRequested = false;
