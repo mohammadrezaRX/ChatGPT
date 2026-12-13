@@ -8563,8 +8563,8 @@ namespace MultiplayerCampaign
                 catch (Exception ex)
                 {
                     HostConsole.WriteLine(
-                        "[!] Network message error: " +
-                        ex.Message
+                        "[!] Network message error:" +
+                        Environment.NewLine + ex
                     );
                 }
             }
