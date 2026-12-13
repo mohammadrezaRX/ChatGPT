@@ -909,3 +909,258 @@ internal static class MpcNativeCharacterCreationFix
     }
 
 }
+
+namespace MultiplayerCampaign
+{
+    internal static class MpcPlayerPortraits
+    {
+        private static SandBox.GauntletUI.Map.GauntletLayer _layer;
+        private static MpcPlayerPortraitsVM _view;
+        private static bool _broken;
+
+        private static System.Collections.Generic.List<Hero> GetOtherPlayers()
+        {
+            var result = new System.Collections.Generic.List<Hero>();
+
+            if (MultiplayerSessionState.IsHost)
+            {
+                RemoteCampaignPlayerRecord[] records =
+                    MultiplayerCampaignRebuildLayer.RemoteCampaignPlayerRegistry.Snapshot();
+
+                for (int i = 0; i < records.Length; i++)
+                {
+                    RemoteCampaignPlayerRecord record = records[i];
+                    Hero hero = record == null ? null : Hero.Find(record.HeroId);
+                    if (hero != null && hero.IsAlive && hero != Hero.MainHero &&
+                        !result.Contains(hero))
+                        result.Add(hero);
+                }
+            }
+            else if (MultiplayerSessionState.IsClient)
+            {
+                string hostPartyId = MultiplayerCampaignRebuildLayer.MpcSession.RemoteHostPartyId;
+                if (!string.IsNullOrWhiteSpace(hostPartyId))
+                {
+                    foreach (MobileParty party in MobileParty.All)
+                    {
+                        if (party == null || !party.IsActive ||
+                            !string.Equals(party.StringId, hostPartyId, StringComparison.Ordinal))
+                            continue;
+
+                        Hero hostHero = party.LeaderHero;
+                        if (hostHero != null && hostHero.IsAlive && hostHero != Hero.MainHero)
+                            result.Add(hostHero);
+                        break;
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        public static void Tick()
+        {
+            if (_broken)
+                return;
+
+            try
+            {
+                SandBox.View.Map.MapScreen mapScreen = SandBox.View.Map.MapScreen.Instance;
+                SandBox.GauntletUI.Map.GauntletMapBasicView mapView =
+                    mapScreen == null ? null :
+                    mapScreen.GetMapView<SandBox.GauntletUI.Map.GauntletMapBasicView>();
+
+                SandBox.GauntletUI.Map.GauntletLayer layer =
+                    mapView == null ? null : mapView.GauntletNameplateLayer;
+
+                if (layer == null)
+                {
+                    _layer = null;
+                    _view = null;
+                    return;
+                }
+
+                if (layer != _layer)
+                {
+                    _layer = layer;
+                    _view = new MpcPlayerPortraitsVM();
+                    layer.LoadMovie("MpcPlayerPortraits", _view);
+                }
+
+                System.Collections.Generic.List<Hero> heroes = GetOtherPlayers();
+                bool changed = _view.Portraits.Count != heroes.Count;
+                if (!changed)
+                {
+                    for (int i = 0; i < heroes.Count; i++)
+                    {
+                        if (_view.Portraits[i].Hero != heroes[i])
+                        {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (changed)
+                {
+                    _view.Portraits.Clear();
+                    for (int i = 0; i < heroes.Count; i++)
+                        _view.Portraits.Add(new MpcPlayerPortraitVM(heroes[i]));
+                }
+
+                if (ScreenManager.TopScreen != mapScreen)
+                    return;
+
+                float scale = layer.UIContext.Scale;
+                if (scale <= 0f)
+                    return;
+
+                float width = Screen.RealScreenResolutionWidth;
+                float height = Screen.RealScreenResolutionHeight;
+
+                foreach (MpcPlayerPortraitVM portrait in _view.Portraits)
+                    Place(mapScreen, portrait, width, height, scale);
+            }
+            catch (Exception ex)
+            {
+                _broken = true;
+                HostConsole.WriteLine("[!] Player portrait overlay disabled after an error: " + ex);
+            }
+        }
+
+        private static void Place(
+            SandBox.View.Map.MapScreen mapScreen,
+            MpcPlayerPortraitVM portrait,
+            float width,
+            float height,
+            float scale)
+        {
+            if (!SandBox.View.Map.MapCamera.TryLocate(portrait.Hero, out var at, out var _))
+            {
+                portrait.IsShown = false;
+                return;
+            }
+
+            float x = 0f;
+            float y = 0f;
+            float depth = 0f;
+            TaleWorlds.MountAndBlade.MBWindowManager.WorldToScreenInsideUsableArea(
+                mapScreen.MapCameraView.Camera,
+                at.AsVec3(),
+                ref x,
+                ref y,
+                ref depth
+            );
+
+            bool behindCamera = depth < 0f;
+            if (!behindCamera && x > 0f && x < width && y > 0f && y < height)
+            {
+                portrait.IsShown = false;
+                return;
+            }
+
+            float centerX = width / 2f;
+            float centerY = height / 2f;
+            float dx = x - centerX;
+            float dy = y - centerY;
+
+            if (behindCamera)
+            {
+                dx = -dx;
+                dy = -dy;
+            }
+
+            if (Math.Abs(dx) < 1f && Math.Abs(dy) < 1f)
+                dy = 1f;
+
+            float limitX = dx >= 0f ? centerX - 210f * scale : centerX - 90f * scale;
+            float limitY = dy >= 0f ? centerY - 200f * scale : centerY - 110f * scale;
+            float factor = Math.Min(
+                limitX / Math.Max(1f, Math.Abs(dx)),
+                limitY / Math.Max(1f, Math.Abs(dy))
+            );
+
+            portrait.X = (centerX + dx * factor) / scale - 60f;
+            portrait.Y = (centerY + dy * factor) / scale - 55f;
+            portrait.IsShown = true;
+        }
+    }
+
+    internal sealed class MpcPlayerPortraitsVM : ViewModel
+    {
+        [DataSourceProperty]
+        public MBBindingList<MpcPlayerPortraitVM> Portraits { get; } =
+            new MBBindingList<MpcPlayerPortraitVM>();
+    }
+
+    internal sealed class MpcPlayerPortraitVM : ViewModel
+    {
+        internal readonly Hero Hero;
+
+        private float _x;
+        private float _y;
+        private bool _isShown;
+
+        [DataSourceProperty]
+        public TaleWorlds.Core.ViewModelCollection.ImageIdentifiers.CharacterImageIdentifierVM Visual { get; }
+
+        [DataSourceProperty]
+        public string Name { get; }
+
+        [DataSourceProperty]
+        public float X
+        {
+            get { return _x; }
+            set
+            {
+                if (Math.Abs(_x - value) > 0.5f)
+                {
+                    _x = value;
+                    OnPropertyChangedWithValue(value, "X");
+                }
+            }
+        }
+
+        [DataSourceProperty]
+        public float Y
+        {
+            get { return _y; }
+            set
+            {
+                if (Math.Abs(_y - value) > 0.5f)
+                {
+                    _y = value;
+                    OnPropertyChangedWithValue(value, "Y");
+                }
+            }
+        }
+
+        [DataSourceProperty]
+        public bool IsShown
+        {
+            get { return _isShown; }
+            set
+            {
+                if (_isShown != value)
+                {
+                    _isShown = value;
+                    OnPropertyChangedWithValue(value, "IsShown");
+                }
+            }
+        }
+
+        public MpcPlayerPortraitVM(Hero hero)
+        {
+            Hero = hero;
+            Visual = new TaleWorlds.Core.ViewModelCollection.ImageIdentifiers.CharacterImageIdentifierVM(
+                CharacterCode.CreateFrom((BasicCharacterObject)hero.CharacterObject)
+            );
+            Name = hero.Name == null ? "Player" : hero.Name.ToString();
+        }
+
+        public void ExecuteGo()
+        {
+            SandBox.View.Map.MapCamera.Show(Hero);
+        }
+    }
+}
