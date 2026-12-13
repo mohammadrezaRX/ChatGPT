@@ -9802,11 +9802,13 @@ namespace MultiplayerCampaignRebuildLayer
                 bool worldLoaded = client != null && client.IsWorldLoaded;
                 bool isHost = MultiplayerSessionState.IsHost;
 
+                // Both peers need to render the other player's Hero; this is not client-only sync.
+                MpcPlayerPortraits.Tick();
+
                 if (connected && worldLoaded)
                 {
                     MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
                     MpcClientMapMotion.Tick(dt);
-                    MpcPlayerPortraits.Tick();
                     MpcClientPartyRosterMirror.Flush();
                     MpcClientWorldRelationsMirror.Flush();
                     ClientTimer += ClampDt(dt);
