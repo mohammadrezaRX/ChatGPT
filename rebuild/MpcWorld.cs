@@ -1952,6 +1952,32 @@ namespace MultiplayerCampaignRebuildLayer
 
         public static void Tick(float dt)
         {
+            try
+            {
+                TickCore(dt);
+            }
+            catch (Exception ex)
+            {
+                // Unexpected transfer exceptions must not escape Bannerlord's application tick.
+                try
+                {
+                    Fail(
+                        "Unexpected client campaign-transfer exception:" +
+                        Environment.NewLine + ex
+                    );
+                }
+                catch (Exception cleanupError)
+                {
+                    HostConsole.WriteLine(
+                        "[!] Transfer failure cleanup also failed:" +
+                        Environment.NewLine + cleanupError
+                    );
+                }
+            }
+        }
+
+        private static void TickCore(float dt)
+        {
             LoadPhase phase;
             lock (Sync)
                 phase = _phase;
@@ -2310,16 +2336,31 @@ namespace MultiplayerCampaignRebuildLayer
             }
 
             HostConsole.WriteLine("[!] Transfer failed in phase " + failedPhase + ": " + message);
-            CampaignMessageFeed.Show(message);
+            try
+            {
+                CampaignMessageFeed.Show(message);
+            }
+            catch (Exception feedError)
+            {
+                HostConsole.WriteLine("[!] Could not display transfer failure message: " + feedError);
+            }
 
-            MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+            try
+            {
+                MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+            }
+            catch (Exception stateError)
+            {
+                HostConsole.WriteLine("[!] Could not clear transferred-world state: " + stateError);
+            }
 
             try
             {
                 MultiplayerNetworkClient.Instance.Disconnect();
             }
-            catch
+            catch (Exception disconnectError)
             {
+                HostConsole.WriteLine("[!] Could not disconnect after transfer failure: " + disconnectError);
             }
         }
     }
