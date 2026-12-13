@@ -9806,6 +9806,7 @@ namespace MultiplayerCampaignRebuildLayer
                 {
                     MpcSession.SelectOrCreateIdentityFromCurrentPlayer();
                     MpcClientMapMotion.Tick(dt);
+                    MpcPlayerPortraits.Tick();
                     MpcClientPartyRosterMirror.Flush();
                     MpcClientWorldRelationsMirror.Flush();
                     ClientTimer += ClampDt(dt);
