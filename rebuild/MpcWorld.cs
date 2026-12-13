@@ -2115,10 +2115,16 @@ namespace MultiplayerCampaignRebuildLayer
                         throw new InvalidOperationException("The transferred host campaign save could not be loaded.");
                     MpcSandboxLoadDiagnostics.Record("TRANSFER: LoadSaveGameData succeeded. ResultType=" + result.GetType().FullName);
 
-                    // This load is initiated from the MPC Gauntlet screen. Remove that
-                    // overlay first; starting a Sandbox campaign while the custom menu
-                    // screen remains on top can make the game-state transition fall back
-                    // to the native Main Menu.
+                    // Match the already-working local MCC load path exactly:
+                    // construct the saved-game manager, close the MPC overlay, then
+                    // hand the LoadResult directly to Bannerlord's game-state loader.
+                    // Do not call MBSaveLoad.OnStartGame here: LoadHostCampaign uses
+                    // this same LoadSaveGameData -> SandBoxGameManager -> StartNewGame
+                    // sequence successfully without that extra lifecycle call.
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Constructing SandBoxGameManager.");
+                    SandBoxGameManager sandboxManager = new SandBoxGameManager(result);
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: SandBoxGameManager constructed.");
+
                     try
                     {
                         ScreenManager.PopScreen();
@@ -2129,9 +2135,6 @@ namespace MultiplayerCampaignRebuildLayer
                         HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError.Message);
                     }
 
-                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBSaveLoad.OnStartGame.");
-                    MBSaveLoad.OnStartGame(result);
-                    MpcSandboxLoadDiagnostics.Record("TRANSFER: MBSaveLoad.OnStartGame returned.");
                     lock (Sync)
                     {
                         _phase = LoadPhase.WaitingForCampaign;
@@ -2142,9 +2145,7 @@ namespace MultiplayerCampaignRebuildLayer
                     }
 
                     HostConsole.WriteLine("[*] Starting the received host campaign...");
-                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Constructing SandBoxGameManager.");
-                    SandBoxGameManager sandboxManager = new SandBoxGameManager(result);
-                    MpcSandboxLoadDiagnostics.Record("TRANSFER: SandBoxGameManager constructed. Calling MBGameManager.StartNewGame.");
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBGameManager.StartNewGame.");
                     MBGameManager.StartNewGame(sandboxManager);
                     MpcSandboxLoadDiagnostics.Record("TRANSFER: MBGameManager.StartNewGame returned.");
                 }
