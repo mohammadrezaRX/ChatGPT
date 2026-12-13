@@ -3458,6 +3458,10 @@ namespace MultiplayerCampaign
         {
             try
             {
+                // The old Campaign is being destroyed/replaced during a guest transfer.
+                if (MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsTransferPending)
+                    return;
+
                 // Start the listener only after the authoritative campaign exists.
                 MultiplayerCampaignSubModule.StartHostIfReady();
 
