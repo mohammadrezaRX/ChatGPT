@@ -369,16 +369,6 @@ namespace MultiplayerCampaign
                 StatusText = "MCC LOAD FAILED";
         }
 
-        public void UpdateNetwork()
-        {
-            MultiplayerNetworkClient.Instance.Update();
-            if (MultiplayerNetworkClient.Instance.ConsumeWorldReady())
-            {
-                StatusText = "LOADING HOST WORLD...";
-                MultiplayerWorldTransfer.FinishClientLoad();
-            }
-        }
-
         private static string GetSlotLabel(int slot)
         {
             string name = MpcFinalCharacterSystemV2.GetName(slot);
@@ -463,12 +453,6 @@ namespace MultiplayerCampaign
                 _layer.IsFocusLayer = true;
                 ScreenManager.TrySetFocus(_layer);
             }
-        }
-
-        protected override void OnFrameTick(float dt)
-        {
-            base.OnFrameTick(dt);
-            if (_vm != null) _vm.UpdateNetwork();
         }
 
         protected override void OnDeactivate()
