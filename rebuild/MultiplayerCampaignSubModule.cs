@@ -412,9 +412,9 @@ namespace MultiplayerCampaign
         protected override void OnSubModuleUnloaded()
         {
             bool preserveTransferredSession =
-                _loadingTransferredWorld ||
                 MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
-                    .ShouldPreserveConnectionOnGameEnd(Game.Current);
+                    .ShouldPreserveConnectionOnGameEnd(Game.Current) ||
+                _loadingTransferredWorld;
 
             if (!preserveTransferredSession)
             {
