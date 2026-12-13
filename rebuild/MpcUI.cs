@@ -689,16 +689,23 @@ internal static class MpcNativeCharacterCreationFix
         {
             try
             {
-                if (MpcCharacterSlots.SelectedSlot < 0)
-                    MpcCharacterSlots.Select(0);
+                int slot = MpcFinalCharacterSystemV2.Selected;
+                if (slot < 0 || slot > 2)
+                {
+                    slot = 0;
+                    if (!MpcFinalCharacterSystemV2.SelectSlot(slot))
+                        throw new IOException("Could not select the local character slot.");
+                }
 
-                __instance.SetStatus("OPENING BANNERLORD CHARACTER CREATION...");
+                __instance.SetStatus(MpcFinalCharacterSystemV2.HasSlot(slot)
+                    ? "OPENING CHARACTER CREATOR — THIS SLOT WILL BE REPLACED"
+                    : "OPENING BANNERLORD CHARACTER CREATOR...");
                 MpcNativeCharacterCreationFix.RequestNativeCharacterCreation();
                 return false;
             }
             catch (Exception ex)
             {
-                try { __instance.SetStatus("CHARACTER CREATION FAILED"); } catch { }
+                try { __instance.SetStatus("CHARACTER CREATION FAILED: " + ex.Message); } catch { }
                 try { HostConsole.WriteLine("[!] Character Creator request: " + ex); } catch { }
                 return false;
             }
