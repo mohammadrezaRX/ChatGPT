@@ -28,3 +28,45 @@ jobs:
           $dll = 'rebuild/bin/Release/netstandard2.0/MultiplayerCampaign.dll'
           if (!(Test-Path $dll)) { throw 'Expected output DLL was not produced' }
           if ((Get-Item $dll).Length -le 0) { throw 'Output DLL is empty' }
+
+      - name: Assemble Bannerlord module
+        shell: pwsh
+        run: |
+          $module = Join-Path $PWD 'dist/MultiplayerCampaign'
+          $dll = 'rebuild/bin/Release/netstandard2.0/MultiplayerCampaign.dll'
+          $prefabs = @(
+            'rebuild/GUI/Prefabs/MultiplayerCampaign.xml',
+            'rebuild/GUI/Prefabs/MpcPlayerPortraits.xml'
+          )
+
+          foreach ($required in @('SubModule.xml', $dll) + $prefabs) {
+            if (!(Test-Path $required)) { throw "Required package file is missing: $required" }
+          }
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $module 'bin/Win64_Shipping_Client') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $module 'GUI/Prefabs') | Out-Null
+          Copy-Item 'SubModule.xml' (Join-Path $module 'SubModule.xml') -Force
+          Copy-Item $dll (Join-Path $module 'bin/Win64_Shipping_Client/MultiplayerCampaign.dll') -Force
+          foreach ($prefab in $prefabs) {
+            Copy-Item $prefab (Join-Path $module ('GUI/Prefabs/' + [System.IO.Path]::GetFileName($prefab))) -Force
+            [xml]$prefabXml = Get-Content $prefab -Raw
+            if ($prefabXml.DocumentElement.LocalName -ne 'Prefab' -or $null -eq $prefabXml.Prefab.Window) {
+              throw "Gauntlet prefab must have a Prefab root and Window child: $prefab"
+            }
+          }
+
+          [xml]$manifestXml = Get-Content (Join-Path $module 'SubModule.xml') -Raw
+          if ($manifestXml.Module.Id.value -ne 'MultiplayerCampaign') { throw 'Unexpected module ID.' }
+          if ($manifestXml.Module.SubModules.SubModule.DLLName.value -ne 'MultiplayerCampaign.dll') { throw 'DLL name does not match manifest.' }
+          if ($manifestXml.Module.SubModules.SubModule.SubModuleClassType.value -ne 'MultiplayerCampaign.MultiplayerCampaignSubModule') { throw 'SubModule class type does not match compiled source.' }
+
+          $files = @(Get-ChildItem $module -File -Recurse)
+          if ($files.Count -ne 4) { throw "Expected exactly 4 runtime files, found $($files.Count)." }
+          Get-ChildItem $module -Recurse | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Upload packaged test module
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiplayerCampaign-LAN-Player-Identity
+          path: dist/**
+          if-no-files-found: error
