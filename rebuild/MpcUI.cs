@@ -924,12 +924,12 @@ namespace MultiplayerCampaign
 
             if (MultiplayerSessionState.IsHost)
             {
-                RemoteCampaignPlayerRecord[] records =
+                var records =
                     MultiplayerCampaignRebuildLayer.RemoteCampaignPlayerRegistry.Snapshot();
 
                 for (int i = 0; i < records.Length; i++)
                 {
-                    RemoteCampaignPlayerRecord record = records[i];
+                    var record = records[i];
                     Hero hero = record == null ? null : Hero.Find(record.HeroId);
                     if (hero != null && hero.IsAlive && hero != Hero.MainHero &&
                         !result.Contains(hero))
@@ -1015,8 +1015,8 @@ namespace MultiplayerCampaign
                 if (scale <= 0f)
                     return;
 
-                float width = Screen.RealScreenResolutionWidth;
-                float height = Screen.RealScreenResolutionHeight;
+                float width = TaleWorlds.Engine.Screen.RealScreenResolutionWidth;
+                float height = TaleWorlds.Engine.Screen.RealScreenResolutionHeight;
 
                 foreach (MpcPlayerPortraitVM portrait in _view.Portraits)
                     Place(mapScreen, portrait, width, height, scale);
@@ -1028,6 +1028,67 @@ namespace MultiplayerCampaign
             }
         }
 
+        private static bool TryLocate(Hero hero, out CampaignVec2 at, out string where)
+        {
+            at = default(CampaignVec2);
+            where = null;
+
+            if (hero == null || !hero.IsAlive)
+                return false;
+
+            if (hero.PartyBelongedTo != null &&
+                hero.PartyBelongedTo.CurrentSettlement == null)
+            {
+                at = hero.PartyBelongedTo.Position;
+                where = "on the road";
+                return true;
+            }
+
+            if (hero.PartyBelongedToAsPrisoner != null)
+            {
+                at = hero.PartyBelongedToAsPrisoner.Position;
+                where = "held prisoner";
+                return true;
+            }
+
+            Settlement settlement = hero.CurrentSettlement;
+            if (settlement == null)
+            {
+                settlement = hero.PartyBelongedTo != null
+                    ? hero.PartyBelongedTo.CurrentSettlement
+                    : null;
+                if (settlement == null)
+                    settlement = hero.StayingInSettlement;
+            }
+
+            if (settlement != null)
+            {
+                at = settlement.GatePosition;
+                where = "in " + settlement.Name;
+                return true;
+            }
+
+            if (hero.LastKnownClosestSettlement != null)
+            {
+                at = hero.LastKnownClosestSettlement.GatePosition;
+                where = "last seen near " + hero.LastKnownClosestSettlement.Name;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void ShowHero(Hero hero)
+        {
+            SandBox.View.Map.MapScreen map = SandBox.View.Map.MapScreen.Instance;
+            CampaignVec2 at;
+            string where;
+            if (map == null || map.MapCameraView == null || !TryLocate(hero, out at, out where))
+                return;
+
+            map.MapCameraView.FastMoveCameraToPosition(at, false);
+        }
+
         private static void Place(
             SandBox.View.Map.MapScreen mapScreen,
             MpcPlayerPortraitVM portrait,
@@ -1035,7 +1096,7 @@ namespace MultiplayerCampaign
             float height,
             float scale)
         {
-            if (!SandBox.View.Map.MapCamera.TryLocate(portrait.Hero, out var at, out var _))
+            if (!TryLocate(portrait.Hero, out var at, out var _))
             {
                 portrait.IsShown = false;
                 return;
@@ -1160,7 +1221,7 @@ namespace MultiplayerCampaign
 
         public void ExecuteGo()
         {
-            SandBox.View.Map.MapCamera.Show(Hero);
+            ShowHero(Hero);
         }
     }
 }
