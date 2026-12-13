@@ -7473,8 +7473,8 @@ public sealed class MultiplayerCampaignHost
                 false;
 
             HostConsole.WriteLine(
-                "[!] Server start failed: " +
-                ex.Message
+                "[!] Server start failed:" +
+                Environment.NewLine + ex
             );
 
             Stop();
