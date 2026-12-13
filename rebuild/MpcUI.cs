@@ -903,7 +903,7 @@ internal static class MpcNativeCharacterCreationFix
                 writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.UnspentFocusPoints);
                 writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.UnspentAttributePoints);
                 writer.Flush();
-                return "MPC_PROFILE_2:" + Convert.ToBase64String(memory.ToArray());
+                return "MPC_PROFILE_3:" + Convert.ToBase64String(memory.ToArray());
             }
         }
     }
