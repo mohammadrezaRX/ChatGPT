@@ -3456,17 +3456,27 @@ namespace MultiplayerCampaign
 
         private void OnCampaignTick(float dt)
         {
-            // Network client messages and world synchronization are pumped by
-            // MultiplayerCampaignSubModule.OnApplicationTick, including at the menu.
-            MultiplayerCampaignSubModule.StartHostIfReady();
-
-            _hostMaintenanceTimer += Math.Max(0f, Math.Min(1f, dt));
-            if (_hostMaintenanceTimer >= 0.10f)
+            try
             {
-                _hostMaintenanceTimer = 0f;
-                MultiplayerCampaignHost host = MultiplayerCampaignSubModule.GetHost();
-                if (host != null)
-                    host.Update();
+                // Start the listener only after the authoritative campaign exists.
+                MultiplayerCampaignSubModule.StartHostIfReady();
+
+                _hostMaintenanceTimer += Math.Max(0f, Math.Min(1f, dt));
+                if (_hostMaintenanceTimer >= 0.10f)
+                {
+                    _hostMaintenanceTimer = 0f;
+                    MultiplayerCampaignHost host = MultiplayerCampaignSubModule.GetHost();
+                    if (host != null)
+                        host.Update();
+                }
+            }
+            catch (Exception ex)
+            {
+                // Never let an MPC host/network callback take down the campaign tick.
+                HostConsole.WriteLine(
+                    "[!] Campaign host tick failed:" +
+                    Environment.NewLine + ex
+                );
             }
         }
 
