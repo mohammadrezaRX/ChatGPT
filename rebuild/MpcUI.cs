@@ -1051,7 +1051,7 @@ namespace MultiplayerCampaign
                 return true;
             }
 
-            Settlement settlement = hero.CurrentSettlement;
+            TaleWorlds.CampaignSystem.Settlements.Settlement settlement = hero.CurrentSettlement;
             if (settlement == null)
             {
                 settlement = hero.PartyBelongedTo != null
@@ -1078,7 +1078,7 @@ namespace MultiplayerCampaign
             return false;
         }
 
-        private static void ShowHero(Hero hero)
+        internal static void ShowHero(Hero hero)
         {
             SandBox.View.Map.MapScreen map = SandBox.View.Map.MapScreen.Instance;
             CampaignVec2 at;
@@ -1221,7 +1221,7 @@ namespace MultiplayerCampaign
 
         public void ExecuteGo()
         {
-            ShowHero(Hero);
+            MpcPlayerPortraits.ShowHero(Hero);
         }
     }
 }
