@@ -102,6 +102,9 @@ namespace MultiplayerCampaign
         {
             base.OnApplicationTick(dt);
 
+            // The local MPC profile creator runs outside the multiplayer Campaign tick.
+            MpcNativeCharacterCreationFix.Tick();
+
             // Keep game-state changes and network-message dispatch on Bannerlord's game thread.
             MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
 
