@@ -531,6 +531,7 @@ internal static class MpcNativeCharacterCreationFix
                 _profileActive = true;
                 _exitPending = false;
                 _waitingForMenu = false;
+                _menuStableSeconds = 0f;
                 _creatorStateOpened = false;
                 _requestUtc = DateTime.UtcNow;
                 _returnStatus = "";
