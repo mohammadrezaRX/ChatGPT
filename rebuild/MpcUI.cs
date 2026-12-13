@@ -296,17 +296,44 @@ namespace MultiplayerCampaign
 
         public void ExecuteStartHost()
         {
-            string name = string.IsNullOrWhiteSpace(PlayerName) ? "Host" : PlayerName.Trim();
-            LocalPlayerState.SetDisplayName(name);
-            StatusText = "LOADING MCC...";
-            MultiplayerCampaignSubModule.RequestHost();
-            if (!MultiplayerCampaignSubModule.LoadHostCampaign())
+            try
             {
-                StatusText = "MCC LOAD FAILED";
-                MultiplayerCampaignSubModule.StopHost();
-                return;
+                // Enable the diagnostic file before loading the host save so that
+                // failures during both campaign loading and listener startup survive a crash.
+                try
+                {
+                    MultiplayerCampaignRebuildLayer.MpcSandboxLoadDiagnostics.Reset();
+                }
+                catch (Exception diagnosticError)
+                {
+                    HostConsole.WriteLine("[!] Could not initialize host diagnostics: " + diagnosticError);
+                }
+
+                string name = string.IsNullOrWhiteSpace(PlayerName) ? "Host" : PlayerName.Trim();
+                LocalPlayerState.SetDisplayName(name);
+                StatusText = "LOADING MCC...";
+                HostConsole.WriteLine("[HOST FLOW] Host button selected. Name=" + name);
+
+                MultiplayerCampaignSubModule.RequestHost();
+                if (!MultiplayerCampaignSubModule.LoadHostCampaign())
+                {
+                    StatusText = "MCC LOAD FAILED";
+                    MultiplayerCampaignSubModule.StopHost();
+                    return;
+                }
+
+                StatusText = "MCC LOADED";
+                HostConsole.WriteLine("[HOST FLOW] MCC load request accepted.");
             }
-            StatusText = "MCC LOADED";
+            catch (Exception ex)
+            {
+                StatusText = "HOST START FAILED";
+                HostConsole.WriteLine(
+                    "[!] Host button failed:" +
+                    Environment.NewLine + ex
+                );
+                MultiplayerCampaignSubModule.StopHost();
+            }
         }
 
         public void ExecuteJoinHost()
