@@ -2245,11 +2245,88 @@ namespace MultiplayerCampaignRebuildLayer
     {
         private static readonly object Sync = new object();
         private static string LastTransition = "";
+        private static bool _fileLoggingEnabled;
+
+        private static string TraceFilePath
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Personal),
+                    "Mount and Blade II Bannerlord",
+                    "MPC_LoadTrace.txt"
+                );
+            }
+        }
 
         internal static void Reset()
         {
             lock (Sync)
+            {
                 LastTransition = "";
+                try
+                {
+                    string path = TraceFilePath;
+                    string directory = Path.GetDirectoryName(path);
+                    if (string.IsNullOrWhiteSpace(directory))
+                        throw new InvalidOperationException("The Documents log folder could not be resolved.");
+
+                    Directory.CreateDirectory(directory);
+                    File.WriteAllText(
+                        path,
+                        "MULTIPLAYER CAMPAIGN LOAD TRACE" + Environment.NewLine +
+                        "Started: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + Environment.NewLine +
+                        "Log file: " + path + Environment.NewLine +
+                        "----------------------------------------" + Environment.NewLine,
+                        new UTF8Encoding(false)
+                    );
+                    _fileLoggingEnabled = true;
+                    File.AppendAllText(
+                        path,
+                        "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] [TRACE] Diagnostic file created." + Environment.NewLine,
+                        new UTF8Encoding(false)
+                    );
+                }
+                catch (Exception ex)
+                {
+                    _fileLoggingEnabled = false;
+                    try
+                    {
+                        Debug.Print("[MultiplayerCampaign] [!] Could not create MPC_LoadTrace.txt: " + ex);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static void Record(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+                return;
+
+            lock (Sync)
+            {
+                if (!_fileLoggingEnabled)
+                    return;
+
+                try
+                {
+                    File.AppendAllText(
+                        TraceFilePath,
+                        "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + message + Environment.NewLine,
+                        new UTF8Encoding(false)
+                    );
+                }
+                catch (Exception ex)
+                {
+                    _fileLoggingEnabled = false;
+                    try
+                    {
+                        Debug.Print("[MultiplayerCampaign] [!] MPC load trace file write failed: " + ex);
+                    }
+                    catch { }
+                }
+            }
         }
 
         private static MethodBase TargetMethod()
