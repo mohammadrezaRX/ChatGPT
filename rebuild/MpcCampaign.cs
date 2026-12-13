@@ -3747,13 +3747,9 @@ namespace MultiplayerCampaign
 
         private void OnCampaignTick(float dt)
         {
-            // This behavior only pumps network messages.
-            // MpcNetworkRuntime owns world synchronization and has one tick patch.
+            // Network client messages and world synchronization are pumped by
+            // MultiplayerCampaignSubModule.OnApplicationTick, including at the menu.
             MultiplayerCampaignSubModule.StartHostIfReady();
-
-            MultiplayerNetworkClient client = MultiplayerNetworkClient.Instance;
-            if (client != null)
-                client.Update();
 
             _hostMaintenanceTimer += Math.Max(0f, Math.Min(1f, dt));
             if (_hostMaintenanceTimer >= 0.10f)
