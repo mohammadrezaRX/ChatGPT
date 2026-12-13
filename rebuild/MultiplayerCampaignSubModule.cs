@@ -287,6 +287,18 @@ namespace MultiplayerCampaign
                         result
                     );
 
+                // LoadHostCampaign is launched from the MPC screen. Remove the
+                // overlay before handing control to Bannerlord's campaign state machine.
+                try
+                {
+                    ScreenManager.PopScreen();
+                    HostConsole.WriteLine("[*] Closed the Multiplayer Campaign screen before starting MCC.");
+                }
+                catch (Exception screenError)
+                {
+                    HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError.Message);
+                }
+
                 MBGameManager.StartNewGame(
                     manager
                 );
