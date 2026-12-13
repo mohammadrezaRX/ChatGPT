@@ -615,8 +615,14 @@ namespace MultiplayerCampaignRebuildLayer
         [HarmonyPatch(typeof(MultiplayerCampaignSubModule), "OnGameEnd")]
         private static class GameEndPatch
         {
-            private static void Postfix()
+            private static void Postfix(Game game)
             {
+                // OnGameEnd also fires while the guest's old Campaign is being
+                // replaced by the authoritative host save. Do not clear the
+                // newly-bound client's party/sync state for that transition.
+                if (MpcClientCampaignTransfer.ShouldPreserveConnectionOnGameEnd(game))
+                    return;
+
                 MpcNetworkRuntime.Clear();
             }
         }

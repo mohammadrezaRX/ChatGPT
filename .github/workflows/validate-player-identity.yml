@@ -43,6 +43,11 @@ jobs:
             throw 'Obsolete Harmony network redirect remains.'
           }
 
+          $patches = Get-Content 'rebuild/MpcPatches.cs' -Raw
+          if (-not $patches.Contains('MpcClientCampaignTransfer.ShouldPreserveConnectionOnGameEnd(game)')) {
+            throw 'Campaign end cleanup must respect an in-progress transferred-world lifecycle.'
+          }
+
       - name: Verify .NET
         run: dotnet --info
 
