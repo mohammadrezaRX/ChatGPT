@@ -2536,6 +2536,7 @@ namespace MultiplayerCampaignRebuildLayer
         private enum LoadPhase
         {
             Idle,
+            EndingCampaign,
             WaitingForMenu,
             WaitingForCampaign,
             BindingPlayer
@@ -2633,7 +2634,9 @@ namespace MultiplayerCampaignRebuildLayer
                     _clanId = clanId;
                     _partyId = partyId;
                     _lastError = null;
-                    _phase = LoadPhase.WaitingForMenu;
+                    _phase = Game.Current != null
+                        ? LoadPhase.EndingCampaign
+                        : LoadPhase.WaitingForMenu;
                     _phaseStartedUtc = DateTime.UtcNow;
                     _menuStableSeconds = 0f;
 
@@ -2648,17 +2651,10 @@ namespace MultiplayerCampaignRebuildLayer
                 }
             }
 
-            try
-            {
-                HostConsole.WriteLine("[*] Closing the local campaign to load the authoritative host save...");
-                MBGameManager.EndGame();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Fail("Could not close the local campaign: " + ex.Message);
-                return false;
-            }
+            HostConsole.WriteLine(
+                "[*] Host campaign received. Scheduling a safe transition to the main menu..."
+            );
+            return true;
         }
 
         public static void Cancel()
@@ -2702,6 +2698,36 @@ namespace MultiplayerCampaignRebuildLayer
             if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 120.0)
             {
                 Fail("The host campaign did not finish loading within two minutes.");
+                return;
+            }
+
+            if (phase == LoadPhase.EndingCampaign)
+            {
+                try
+                {
+                    lock (Sync)
+                    {
+                        if (_phase != LoadPhase.EndingCampaign)
+                            return;
+
+                        _phase = LoadPhase.WaitingForMenu;
+                        _phaseStartedUtc = DateTime.UtcNow;
+                        _menuStableSeconds = 0f;
+                    }
+
+                    if (Game.Current != null)
+                    {
+                        HostConsole.WriteLine(
+                            "[*] Closing the local campaign on the application tick..."
+                        );
+                        MBGameManager.EndGame();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Fail("Could not close the local campaign safely: " + ex.Message);
+                }
+
                 return;
             }
 
