@@ -5347,6 +5347,18 @@ namespace MultiplayerCampaign
             }
         }
 
+        public static string GetSelectedCharacterData()
+        {
+            EnsureLoaded();
+            lock (Sync)
+            {
+                return SelectedSlot >= 0 && SelectedSlot < SlotCount &&
+                    Slots[SelectedSlot] != null &&
+                    !string.IsNullOrWhiteSpace(Slots[SelectedSlot].CharacterData)
+                    ? Slots[SelectedSlot].CharacterData : null;
+            }
+        }
+
         public static string GetSelectedCharacterId()
         {
             EnsureLoaded();
