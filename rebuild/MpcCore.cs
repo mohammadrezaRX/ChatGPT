@@ -113,6 +113,15 @@ internal static class HostConsole
             return;
         }
 
+        // Persist all MPC diagnostic messages while a guest campaign load is in progress.
+        try
+        {
+            MultiplayerCampaignRebuildLayer.MpcSandboxLoadDiagnostics.Record(message);
+        }
+        catch
+        {
+        }
+
         lock (Sync)
         {
             try
