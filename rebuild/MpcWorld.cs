@@ -176,6 +176,80 @@ internal static class WorldTransferPacketBuilder
                 }
             );
     }
+
+    public static string ComputeSha256(byte[] data)
+    {
+        if (data == null)
+            throw new ArgumentNullException("data");
+
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(data);
+            return BitConverter.ToString(hash).Replace("-", "");
+        }
+    }
+
+    public static byte[] BuildReceiptAck(byte[] data)
+    {
+        if (data == null)
+            throw new ArgumentNullException("data");
+
+        string hash = ComputeSha256(data);
+        return NetworkProtocol.CreatePayload(writer =>
+        {
+            writer.Write(MultiplayerSessionId.Get());
+            writer.Write((long)data.LongLength);
+            writer.Write(hash);
+        });
+    }
+
+    public static bool ValidateReceiptAck(
+        byte[] payload,
+        string expectedSessionId,
+        long expectedLength,
+        string expectedHash,
+        out string error)
+    {
+        error = null;
+        try
+        {
+            using (MemoryStream stream = new MemoryStream(payload ?? Array.Empty<byte>()))
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
+            {
+                string sessionId = reader.ReadString();
+                long length = reader.ReadInt64();
+                string hash = reader.ReadString();
+
+                if (stream.Position != stream.Length)
+                    throw new InvalidDataException("Unexpected data in the client receipt acknowledgement.");
+
+                if (!string.Equals(sessionId, expectedSessionId, StringComparison.Ordinal))
+                {
+                    error = "The client receipt belongs to a different world session.";
+                    return false;
+                }
+
+                if (length != expectedLength)
+                {
+                    error = "The client acknowledged " + length + " bytes; expected " + expectedLength + ".";
+                    return false;
+                }
+
+                if (!string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "The client received campaign data, but its SHA-256 checksum does not match the host save.";
+                    return false;
+                }
+
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            error = "Invalid client receipt acknowledgement: " + ex.Message;
+            return false;
+        }
+    }
 }
 
 
@@ -442,27 +516,18 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void FinishClientLoad()
+    public static byte[] FinishClientLoad()
     {
         byte[] world;
 
         lock (Sync)
         {
-            if (
-                !_complete ||
-                _worldData == null)
-            {
-                return;
-            }
+            if (!_complete || _worldData == null)
+                return null;
 
-            world =
-                _worldData;
-
-            _worldData =
-                null;
-
-            _complete =
-                false;
+            world = _worldData;
+            _worldData = null;
+            _complete = false;
         }
 
         /*
@@ -483,9 +548,14 @@ public static class MultiplayerWorldTransfer
                 partyId))
         {
             HostConsole.WriteLine(
-                "[!] The received host campaign could not be loaded."
+                "[!] The received host campaign could not be loaded; no receipt acknowledgement will be sent."
             );
+            return null;
         }
+
+        // Acknowledge only after the complete byte stream was verified,
+        // written to the guest save slot, and registered by Bannerlord.
+        return WorldTransferPacketBuilder.BuildReceiptAck(world);
     }
 
 
@@ -1013,59 +1083,72 @@ internal static class WorldTransferHostService
     private const int ChunkSize =
         48 * 1024;
 
-    public static async Task SendData(
+    public static async Task<bool> SendData(
         HostClientConnection client,
         byte[] world)
     {
         if (client == null || !client.IsConnected)
-            return;
+            throw new IOException("The guest TCP connection is not active.");
 
         if (world == null || world.Length == 0)
-        {
-            client.SendError("The host campaign save is empty.");
-            return;
-        }
+            throw new InvalidDataException("The host campaign save is empty.");
 
         if (!WorldTransferValidator.IsValidLength(world.LongLength))
-        {
-            client.SendError("The host campaign save exceeds the LAN transfer limit.");
-            return;
-        }
+            throw new InvalidDataException("The host campaign save exceeds the LAN transfer limit.");
 
-        client.Send(
+        bool beginSent = client.Send(
             new NetworkMessageData(
                 NetworkPacketType.WorldBegin,
                 WorldTransferPacketBuilder.BuildBegin(world.LongLength)
             )
         );
 
+        if (!beginSent)
+            throw new IOException("The guest connection closed before the campaign transfer could begin.");
+
         int offset = 0;
-        while (offset < world.Length && client.IsConnected)
+        int chunkIndex = 0;
+        while (offset < world.Length)
         {
+            if (!client.IsConnected)
+                throw new IOException("The guest disconnected after " + offset + " of " + world.Length + " bytes.");
+
             int count = Math.Min(ChunkSize, world.Length - offset);
             byte[] chunk = new byte[count];
             Buffer.BlockCopy(world, offset, chunk, 0, count);
 
-            client.Send(
+            if (!client.Send(
                 new NetworkMessageData(
                     NetworkPacketType.WorldChunk,
                     WorldTransferPacketBuilder.BuildChunk(chunk)
-                )
-            );
+                )))
+            {
+                throw new IOException("TCP send failed at byte " + offset + " of " + world.Length + ".");
+            }
 
             offset += count;
+            chunkIndex++;
             await Task.Yield();
         }
 
-        if (client.IsConnected && offset == world.Length)
+        if (!client.IsConnected)
+            throw new IOException("The guest disconnected before the campaign completion packet.");
+
+        if (!client.Send(
+            new NetworkMessageData(
+                NetworkPacketType.WorldComplete,
+                WorldTransferPacketBuilder.BuildComplete()
+            )))
         {
-            client.Send(
-                new NetworkMessageData(
-                    NetworkPacketType.WorldComplete,
-                    WorldTransferPacketBuilder.BuildComplete()
-                )
-            );
+            throw new IOException("TCP send failed while sending the campaign completion packet.");
         }
+
+        HostConsole.WriteLine(
+            "[*] Campaign bytes written to TCP stream: " + offset +
+            "/" + world.Length + " (" + chunkIndex + " chunks). Waiting for client receipt acknowledgement..."
+        );
+
+        return true;
     }
 
     
@@ -1643,15 +1726,50 @@ namespace MultiplayerCampaignRebuildLayer
         {
             try
             {
-                await WorldTransferHostService.SendData(client, bytes);
-                HostConsole.WriteLine("[*] Authoritative host campaign sent to guest.");
+                string sessionId = MultiplayerSessionId.Get();
+                string expectedHash = WorldTransferPacketBuilder.ComputeSha256(bytes);
+
+                bool streamWritten = await WorldTransferHostService.SendData(client, bytes);
+                if (!streamWritten)
+                    throw new IOException("The campaign data could not be written to the guest TCP stream.");
+
+                Task<byte[]> acknowledgementTask = client.CampaignTransferAck;
+                Task timeoutTask = Task.Delay(TimeSpan.FromSeconds(45));
+                Task completedTask = await Task.WhenAny(
+                    (Task)acknowledgementTask,
+                    timeoutTask
+                );
+
+                if (!object.ReferenceEquals(completedTask, acknowledgementTask))
+                    throw new TimeoutException("No client receipt acknowledgement arrived within 45 seconds.");
+
+                byte[] acknowledgement = await acknowledgementTask;
+                string validationError;
+                if (!WorldTransferPacketBuilder.ValidateReceiptAck(
+                    acknowledgement,
+                    sessionId,
+                    bytes.LongLength,
+                    expectedHash,
+                    out validationError))
+                {
+                    throw new InvalidDataException(validationError ?? "The client receipt acknowledgement was invalid.");
+                }
+
+                HostConsole.WriteLine(
+                    "[+] Client confirmed the complete campaign transfer (" +
+                    bytes.Length + " bytes); SHA-256 matches the host save."
+                );
             }
             catch (Exception ex)
             {
+                HostConsole.WriteLine(
+                    "[!] Campaign data was sent, but client receipt was not confirmed: " + ex.Message
+                );
+
                 try
                 {
-                    client.SendError("Campaign transfer failed: " + ex.Message);
-                    client.Close();
+                    if (client != null && client.IsConnected)
+                        client.SendError("Campaign receipt was not confirmed: " + ex.Message);
                 }
                 catch
                 {
