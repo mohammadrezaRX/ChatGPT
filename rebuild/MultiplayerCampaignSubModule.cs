@@ -388,7 +388,11 @@ namespace MultiplayerCampaign
              * TCP must remain alive.
              */
 
-            if (_loadingTransferredWorld)
+            bool preserveTransferredConnection =
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                    .ShouldPreserveConnectionOnGameEnd(game);
+
+            if (_loadingTransferredWorld || preserveTransferredConnection)
             {
                 base.OnGameEnd(game);
                 return;
@@ -407,17 +411,20 @@ namespace MultiplayerCampaign
 
         protected override void OnSubModuleUnloaded()
         {
-            RemotePlayerManager.Clear();
+            bool preserveTransferredSession =
+                _loadingTransferredWorld ||
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                    .ShouldPreserveConnectionOnGameEnd(Game.Current);
 
-            StopHost();
-
-            MultiplayerNetworkClient
-                .Instance
-                .Disconnect();
+            if (!preserveTransferredSession)
+            {
+                RemotePlayerManager.Clear();
+                StopHost();
+                MultiplayerNetworkClient.Instance.Disconnect();
+            }
 
             _clientRequested = false;
             _clientAddress = null;
-
             base.OnSubModuleUnloaded();
         }
     

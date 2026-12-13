@@ -1820,6 +1820,7 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _partyId;
         private static string _lastError;
         private static bool _endGameRequested;
+        private static Game _sourceGame;
         private static DateTime _campaignLoadStartedUtc;
         private static float _returnedToMenuStableSeconds;
         private static bool _returnedToMenuReported;
@@ -1830,6 +1831,18 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 lock (Sync)
                     return _phase != LoadPhase.Idle;
+            }
+        }
+
+        public static bool ShouldPreserveConnectionOnGameEnd(Game game)
+        {
+            lock (Sync)
+            {
+                bool isSourceGame = _sourceGame != null && ReferenceEquals(_sourceGame, game);
+                if (isSourceGame)
+                    _sourceGame = null;
+
+                return _phase != LoadPhase.Idle || isSourceGame;
             }
         }
 
@@ -1868,6 +1881,8 @@ namespace MultiplayerCampaignRebuildLayer
                 if (_phase != LoadPhase.Idle)
                     return false;
 
+                _sourceGame = Game.Current;
+
                 try
                 {
                     string clientSavePath = BuildSavePath(clientSaveName);
@@ -1902,6 +1917,7 @@ namespace MultiplayerCampaignRebuildLayer
                 catch (Exception ex)
                 {
                     _lastError = ex.Message;
+                    _sourceGame = null;
                     HostConsole.WriteLine("[!] Could not write the received campaign save: " + ex.Message);
                     return false;
                 }
@@ -1918,6 +1934,7 @@ namespace MultiplayerCampaignRebuildLayer
             lock (Sync)
             {
                 _phase = LoadPhase.Idle;
+                _sourceGame = null;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
@@ -2284,6 +2301,7 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 failedPhase = _phase;
                 _phase = LoadPhase.Idle;
+                _sourceGame = null;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
