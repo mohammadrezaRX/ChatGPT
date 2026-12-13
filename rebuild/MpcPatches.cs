@@ -542,15 +542,6 @@ namespace MultiplayerCampaign
 
 
 
-    [HarmonyLib.HarmonyPatch(typeof(MultiplayerCampaignSubModule), "OnGameEnd")]
-    internal static class MpcFinalGameEndPatchV2
-    {
-        private static void Postfix()
-        {
-            try { MpcFinalCharacterSystemV2.ResetSelection(); } catch { }
-        }
-    }
-
 }
 
 namespace MultiplayerCampaignRebuildLayer
