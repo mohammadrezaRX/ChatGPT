@@ -95,6 +95,9 @@ internal sealed class HostClientConnection
     private readonly object _sendLock =
         new object();
 
+    private readonly TaskCompletionSource<byte[]> _campaignTransferAck =
+        new TaskCompletionSource<byte[]>();
+
     private bool _closed;
 
     public string PlayerId
@@ -131,6 +134,16 @@ internal sealed class HostClientConnection
     {
         get;
         set;
+    }
+
+    public Task<byte[]> CampaignTransferAck
+    {
+        get { return _campaignTransferAck.Task; }
+    }
+
+    private void SetCampaignTransferAck(byte[] payload)
+    {
+        _campaignTransferAck.TrySetResult(payload);
     }
 
     public bool IsConnected
@@ -397,6 +410,10 @@ internal sealed class HostClientConnection
             case NetworkPacketType.ResyncRequest:
                 HandleResyncRequest();
                 break;
+
+            case NetworkPacketType.WorldReceivedAck:
+                SetCampaignTransferAck(payload);
+                break;
         }
     }
 
@@ -536,43 +553,41 @@ internal sealed class HostClientConnection
      * ========================================================
      */
 
-    public void Send(
+    public bool Send(
         NetworkMessageData message)
     {
-        if (
-            message == null ||
-            _closed)
-        {
-            return;
-        }
+        if (message == null || _closed)
+            return false;
 
-        byte[] frame =
-            NetworkProtocol.BuildFrame(
+        try
+        {
+            byte[] frame = NetworkProtocol.BuildFrame(
                 message.Type,
                 message.Payload
             );
 
-        lock (_sendLock)
-        {
-            if (_closed)
+            lock (_sendLock)
             {
-                return;
-            }
+                if (_closed || _stream == null)
+                    return false;
 
+                _stream.Write(frame, 0, frame.Length);
+                _stream.Flush();
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
             try
             {
-                _stream.Write(
-                    frame,
-                    0,
-                    frame.Length
-                );
-
-                _stream.Flush();
+                HostConsole.WriteLine("[!] TCP frame send failed: " + ex.Message);
             }
             catch
             {
-                Close();
             }
+
+            Close();
+            return false;
         }
     }
 
@@ -625,6 +640,9 @@ internal sealed class HostClientConnection
 
         _closed =
             true;
+
+        // Wake a transfer waiting for the guest receipt when the socket closes.
+        _campaignTransferAck.TrySetResult(null);
 
         try
         {
@@ -8114,7 +8132,9 @@ namespace MultiplayerCampaign
 
         PartyRoster = 15,
 
-        WorldRelations = 16
+        WorldRelations = 16,
+
+        WorldReceivedAck = 17
     }
 
 
@@ -8790,8 +8810,24 @@ namespace MultiplayerCampaign
                             "MCC RECEIVED - LOADING..."
                         );
 
-                        MultiplayerWorldTransfer
-                            .FinishClientLoad();
+                        byte[] receipt =
+                            MultiplayerWorldTransfer.FinishClientLoad();
+
+                        if (receipt != null)
+                        {
+                            if (Send(NetworkPacketType.WorldReceivedAck, receipt))
+                            {
+                                HostConsole.WriteLine(
+                                    "[+] Client saved the complete host campaign and sent a TCP receipt acknowledgement."
+                                );
+                            }
+                            else
+                            {
+                                HostConsole.WriteLine(
+                                    "[!] Client saved the host campaign, but could not send the TCP receipt acknowledgement."
+                                );
+                            }
+                        }
                     }
 
                     break;
@@ -9070,39 +9106,27 @@ namespace MultiplayerCampaign
             );
         }
 
-        internal void Send(
+        internal bool Send(
             NetworkPacketType type,
             byte[] payload)
         {
             lock (_sendLock)
             {
-                if (
-                    !IsConnected ||
-                    _stream == null)
-                {
-                    return;
-                }
+                if (!IsConnected || _stream == null)
+                    return false;
 
                 try
                 {
-                    byte[] frame =
-                        NetworkProtocol.BuildFrame(
-                            type,
-                            payload
-                        );
-
-                    _stream.Write(
-                        frame,
-                        0,
-                        frame.Length
-                    );
-
+                    byte[] frame = NetworkProtocol.BuildFrame(type, payload);
+                    _stream.Write(frame, 0, frame.Length);
                     _stream.Flush();
+                    return true;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    IsConnected =
-                        false;
+                    IsConnected = false;
+                    HostConsole.WriteLine("[!] Client TCP send failed: " + ex.Message);
+                    return false;
                 }
             }
         }
