@@ -77,6 +77,8 @@ namespace MultiplayerCampaign
 
         private static bool _hostRequested;
 
+        private static bool _hostStarting;
+
         private static bool _clientRequested;
 
         private static string _clientAddress;
@@ -237,58 +239,43 @@ namespace MultiplayerCampaign
 
         public static bool LoadHostCampaign()
         {
-            if (Campaign.Current != null)
-            {
-                HostConsole.WriteLine(
-                    "[*] MCC already loaded. Reusing current Campaign."
-                );
-                return true;
-            }
+            string stage = "checking current campaign";
 
             try
             {
-                HostConsole.WriteLine(
-                    "[*] Loading MCC..."
-                );
-
-                if (
-                    !MBSaveLoad.IsSaveGameFileExists(
-                        HostSaveName))
+                if (Campaign.Current != null)
                 {
                     HostConsole.WriteLine(
-                        "[!] MCC save was not found."
+                        "[*] MCC already loaded. Reusing current Campaign."
                     );
+                    return true;
+                }
 
+                stage = "checking MCC save slot";
+                HostConsole.WriteLine("[HOST LOAD] Checking MCC save slot.");
+
+                if (!MBSaveLoad.IsSaveGameFileExists(HostSaveName))
+                {
+                    HostConsole.WriteLine("[!] MCC save was not found.");
                     return false;
                 }
 
-                LoadResult result =
-                    MBSaveLoad.LoadSaveGameData(
-                        HostSaveName
-                    );
+                stage = "reading MCC save data";
+                HostConsole.WriteLine("[HOST LOAD] Reading MCC save data.");
 
-                if (
-                    result == null ||
-                    !result.Successful)
+                LoadResult result = MBSaveLoad.LoadSaveGameData(HostSaveName);
+                if (result == null || !result.Successful)
                 {
-                    HostConsole.WriteLine(
-                        "[!] MCC save could not be loaded."
-                    );
-
+                    HostConsole.WriteLine("[!] MCC save could not be loaded.");
                     return false;
                 }
 
-                HostConsole.WriteLine(
-                    "[*] MCC load requested."
-                );
+                stage = "constructing SandboxGameManager";
+                HostConsole.WriteLine("[HOST LOAD] Constructing SandboxGameManager.");
 
-                SandBoxGameManager manager =
-                    new SandBoxGameManager(
-                        result
-                    );
+                SandBoxGameManager manager = new SandBoxGameManager(result);
 
-                // LoadHostCampaign is launched from the MPC screen. Remove the
-                // overlay before handing control to Bannerlord's campaign state machine.
+                // Remove the MPC overlay before handing control to Bannerlord's campaign state machine.
                 try
                 {
                     ScreenManager.PopScreen();
@@ -296,22 +283,23 @@ namespace MultiplayerCampaign
                 }
                 catch (Exception screenError)
                 {
-                    HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError.Message);
+                    HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError);
                 }
 
-                MBGameManager.StartNewGame(
-                    manager
-                );
+                stage = "calling MBGameManager.StartNewGame";
+                HostConsole.WriteLine("[HOST LOAD] Starting the saved MCC campaign.");
 
+                MBGameManager.StartNewGame(manager);
+
+                HostConsole.WriteLine("[HOST LOAD] StartNewGame returned; waiting for Campaign initialization.");
                 return true;
             }
             catch (Exception ex)
             {
                 HostConsole.WriteLine(
-                    "[!] MCC load error: " +
-                    ex.Message
+                    "[!] MCC load failed at stage '" + stage + "':" +
+                    Environment.NewLine + ex
                 );
-
                 return false;
             }
         }
@@ -324,53 +312,71 @@ namespace MultiplayerCampaign
 
         public static void StartHostIfReady()
         {
-            if (!_hostRequested)
-            {
+            if (!_hostRequested || _host != null || _hostStarting)
                 return;
-            }
-
-            if (_host != null)
-            {
-                return;
-            }
 
             if (Campaign.Current == null)
-            {
                 return;
-            }
 
-            MultiplayerSessionId
-                .CreateWorldId(
-                    HostSaveName
-                );
+            _hostStarting = true;
+            MultiplayerCampaignHost host = null;
+            string stage = "creating session id";
 
-            MultiplayerSessionState
-                .StartHost();
-
-            _host =
-                new MultiplayerCampaignHost(
-                    LocalPlayerState.GetDisplayName()
-                );
-
-            _host.Start();
-
-            if (!_host.IsRunning)
+            try
             {
+                HostConsole.WriteLine("[HOST START] Beginning host startup.");
+
+                MultiplayerSessionId.CreateWorldId(HostSaveName);
+
+                stage = "setting host session state";
+                HostConsole.WriteLine("[HOST START] Setting host session state.");
+                MultiplayerSessionState.StartHost();
+
+                stage = "constructing TCP host";
+                HostConsole.WriteLine("[HOST START] Constructing TCP host.");
+                host = new MultiplayerCampaignHost(LocalPlayerState.GetDisplayName());
+                _host = host;
+
+                stage = "starting TCP listener on port 25565";
+                HostConsole.WriteLine("[HOST START] Starting TCP listener on port 25565.");
+                host.Start();
+
+                if (!host.IsRunning)
+                {
+                    _host = null;
+                    _hostRequested = false;
+                    MultiplayerSessionState.Reset();
+                    MultiplayerSessionId.Reset();
+
+                    HostConsole.WriteLine(
+                        "[!] LAN host could not start. " +
+                        "Check whether TCP port 25565 is already in use."
+                    );
+                    return;
+                }
+
+                HostConsole.WriteLine(
+                    "[*] Host startup complete. World session: " +
+                    MultiplayerSessionId.Get()
+                );
+            }
+            catch (Exception ex)
+            {
+                try { host?.Stop(); } catch { }
                 _host = null;
                 _hostRequested = false;
                 MultiplayerSessionState.Reset();
+                MultiplayerSessionId.Reset();
 
                 HostConsole.WriteLine(
-                    "[!] LAN host could not start. " +
-                    "Check whether TCP port 25565 is already in use."
+                    "[!] HOST START FAILED at stage '" + stage + "':" +
+                    Environment.NewLine + ex
                 );
-                return;
             }
-
-            HostConsole.WriteLine(
-                "[*] World session: " +
-                MultiplayerSessionId.Get()
-            );
+            finally
+            {
+                _hostStarting = false;
+            }
         }
 
         /*
