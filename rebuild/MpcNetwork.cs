@@ -10724,6 +10724,27 @@ internal static class MpcNetworkReconnectController
             if (client == null)
                 return;
 
+            // Campaign transfer deliberately ends the old local Campaign before
+            // starting the authoritative host save. Any generic session cleanup
+            // that calls Disconnect during this window must not tear down TCP.
+            // MpcClientCampaignTransfer.Fail() first clears its pending phase,
+            // so real transfer failures can still disconnect normally.
+            if (MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsTransferPending)
+            {
+                try
+                {
+                    HostConsole.WriteLine(
+                        "[!] Suppressed an unintended client Disconnect during the authoritative campaign transfer. Caller: " +
+                        Environment.StackTrace
+                    );
+                }
+                catch
+                {
+                }
+
+                return;
+            }
+
             if (client.IsWorldLoaded || MultiplayerSessionState.IsClient)
                 RequestClientCampaignExit();
 
