@@ -102,18 +102,20 @@ namespace MultiplayerCampaign
         {
             base.OnApplicationTick(dt);
 
-            // Drain disconnect work on the game thread. The TCP task only
-            // raises the request; Bannerlord game-state APIs stay on this thread.
+            // Keep game-state changes and network-message dispatch on Bannerlord's game thread.
             MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
 
-            /*
-             * The transferred campaign must survive the old Campaign
-             * being closed. This loader therefore advances from the
-             * module tick, including while Bannerlord is at the menu.
-             */
-            MultiplayerCampaignRebuildLayer
-                .MpcClientCampaignTransfer
-                .Tick(dt);
+            // Receive the host's save while the client is still at the main menu.
+            MultiplayerNetworkClient networkClient = MultiplayerNetworkClient.Instance;
+            if (networkClient != null)
+                networkClient.Update();
+
+            // The transfer loader advances even when no Campaign exists yet.
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.Tick(dt);
+
+            // Guest time is frozen locally, so synchronization must not depend on Campaign.Tick.
+            if (Campaign.Current != null)
+                MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.Tick(dt);
         }
 
         protected override void OnGameStart(
@@ -167,79 +169,22 @@ namespace MultiplayerCampaign
             _clientAddress = null;
         }
 
-        public static bool LoadClientCampaign()
-        {
-            if (Campaign.Current != null)
-                return true;
-
-            try
-            {
-                HostConsole.WriteLine(
-                    "[*] Loading local MCC for Client..."
-                );
-
-                if (!MBSaveLoad.IsSaveGameFileExists(
-                        HostSaveName))
-                {
-                    HostConsole.WriteLine(
-                        "[!] Local MCC save was not found on Client."
-                    );
-                    return false;
-                }
-
-                LoadResult result =
-                    MBSaveLoad.LoadSaveGameData(
-                        HostSaveName
-                    );
-
-                if (
-                    result == null ||
-                    !result.Successful)
-                {
-                    HostConsole.WriteLine(
-                        "[!] Local MCC save could not be loaded on Client."
-                    );
-                    return false;
-                }
-
-                MBGameManager.StartNewGame(
-                    new SandBoxGameManager(
-                        result
-                    )
-                );
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                HostConsole.WriteLine(
-                    "[!] Client MCC load error: " +
-                    ex.Message
-                );
-
-                return false;
-            }
-        }
-
         public static void StartClientIfReady()
         {
             if (
                 !_clientRequested ||
                 string.IsNullOrWhiteSpace(
-                    _clientAddress) ||
-                Campaign.Current == null)
+                    _clientAddress))
             {
                 return;
             }
 
-            string ip =
-                _clientAddress;
-
+            string ip = _clientAddress;
             _clientAddress = null;
             _clientRequested = false;
 
             HostConsole.WriteLine(
-                "[*] Local MCC ready. Joining world session..."
+                "[*] Connecting to Host. Waiting for the authoritative host campaign..."
             );
 
             MultiplayerNetworkClient
