@@ -1,0 +1,30 @@
+name: Validate LAN Player Identity
+
+on:
+  push:
+    branches: [lan-independent-player-heroes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout feature branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - name: Verify .NET
+        run: dotnet --info
+      - name: Restore
+        run: dotnet restore rebuild/MultiplayerCampaignRebuild.csproj --verbosity normal
+      - name: Build
+        run: dotnet build rebuild/MultiplayerCampaignRebuild.csproj --configuration Release --no-restore --verbosity normal
+      - name: Verify output
+        shell: pwsh
+        run: |
+          $dll = 'rebuild/bin/Release/netstandard2.0/MultiplayerCampaign.dll'
+          if (!(Test-Path $dll)) { throw 'Expected output DLL was not produced' }
+          if ((Get-Item $dll).Length -le 0) { throw 'Output DLL is empty' }
