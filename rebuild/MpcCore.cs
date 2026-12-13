@@ -5211,7 +5211,14 @@ namespace MultiplayerCampaign
 
         public static bool HasSelection
         {
-            get { EnsureLoaded(); lock (Sync) return SelectedSlot >= 0 && SelectedSlot < SlotCount; }
+            get
+            {
+                EnsureLoaded();
+                lock (Sync)
+                    return SelectedSlot >= 0 && SelectedSlot < SlotCount &&
+                        Slots[SelectedSlot] != null &&
+                        !string.IsNullOrWhiteSpace(Slots[SelectedSlot].CharacterData);
+            }
         }
 
         public static int Selected
@@ -5225,30 +5232,64 @@ namespace MultiplayerCampaign
             if (slot < 0 || slot >= SlotCount) return false;
             lock (Sync)
             {
+                int previous = SelectedSlot;
                 SelectedSlot = slot;
-                SaveLocked();
-                return true;
+                if (SaveLocked()) return true;
+                SelectedSlot = previous;
+                return false;
+            }
+        }
+
+        public static bool EnsureSelectedFromExisting()
+        {
+            EnsureLoaded();
+            lock (Sync)
+            {
+                if (SelectedSlot >= 0 && SelectedSlot < SlotCount &&
+                    Slots[SelectedSlot] != null &&
+                    !string.IsNullOrWhiteSpace(Slots[SelectedSlot].CharacterData))
+                    return true;
+
+                for (int i = 0; i < SlotCount; i++)
+                {
+                    if (Slots[i] == null || string.IsNullOrWhiteSpace(Slots[i].CharacterData))
+                        continue;
+
+                    int previous = SelectedSlot;
+                    SelectedSlot = i;
+                    if (SaveLocked()) return true;
+                    SelectedSlot = previous;
+                    return false;
+                }
+
+                return false;
             }
         }
 
         public static MpcFinalCharacterSlotV2 CreateSlot(int slot, string name, string data)
         {
             EnsureLoaded();
-            if (slot < 0 || slot >= SlotCount) return null;
+            if (slot < 0 || slot >= SlotCount || string.IsNullOrWhiteSpace(data)) return null;
             lock (Sync)
             {
+                MpcFinalCharacterSlotV2 previous = Slots[slot];
+                int previousSelected = SelectedSlot;
                 MpcFinalCharacterSlotV2 record = new MpcFinalCharacterSlotV2
                 {
                     Slot = slot,
                     CharacterId = System.Guid.NewGuid().ToString("N"),
                     Name = SafeName(name),
-                    CharacterData = data ?? "",
+                    CharacterData = data,
                     CreatedUtcTicks = System.DateTime.UtcNow.Ticks
                 };
+
                 Slots[slot] = record;
                 SelectedSlot = slot;
-                SaveLocked();
-                return record;
+                if (SaveLocked()) return record;
+
+                Slots[slot] = previous;
+                SelectedSlot = previousSelected;
+                return null;
             }
         }
 
@@ -5259,13 +5300,62 @@ namespace MultiplayerCampaign
             lock (Sync) return Slots[slot];
         }
 
-        public static bool IsEmpty(int slot) { return GetSlot(slot) == null; }
+        public static string GetName(int slot)
+        {
+            MpcFinalCharacterSlotV2 record = GetSlot(slot);
+            return record != null && !string.IsNullOrWhiteSpace(record.CharacterData)
+                ? record.Name
+                : "";
+        }
+
+        public static bool HasSlot(int slot)
+        {
+            MpcFinalCharacterSlotV2 record = GetSlot(slot);
+            return record != null && !string.IsNullOrWhiteSpace(record.CharacterData);
+        }
+
+        public static bool IsEmpty(int slot) { return !HasSlot(slot); }
+
+        public static bool DeleteSlot(int slot)
+        {
+            EnsureLoaded();
+            if (slot < 0 || slot >= SlotCount) return false;
+            lock (Sync)
+            {
+                if (Slots[slot] == null) return true;
+                MpcFinalCharacterSlotV2 previous = Slots[slot];
+                int previousSelected = SelectedSlot;
+                Slots[slot] = null;
+
+                if (SelectedSlot == slot)
+                {
+                    SelectedSlot = -1;
+                    for (int i = 0; i < SlotCount; i++)
+                    {
+                        if (Slots[i] != null && !string.IsNullOrWhiteSpace(Slots[i].CharacterData))
+                        {
+                            SelectedSlot = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (SaveLocked()) return true;
+                Slots[slot] = previous;
+                SelectedSlot = previousSelected;
+                return false;
+            }
+        }
+
         public static string GetSelectedCharacterId()
         {
             EnsureLoaded();
             lock (Sync)
             {
-                return SelectedSlot >= 0 && SelectedSlot < SlotCount && Slots[SelectedSlot] != null ? Slots[SelectedSlot].CharacterId : null;
+                return SelectedSlot >= 0 && SelectedSlot < SlotCount &&
+                    Slots[SelectedSlot] != null &&
+                    !string.IsNullOrWhiteSpace(Slots[SelectedSlot].CharacterData)
+                    ? Slots[SelectedSlot].CharacterId : null;
             }
         }
 
@@ -5274,14 +5364,17 @@ namespace MultiplayerCampaign
             EnsureLoaded();
             lock (Sync)
             {
-                return SelectedSlot >= 0 && SelectedSlot < SlotCount && Slots[SelectedSlot] != null ? Slots[SelectedSlot].Name : "Player";
+                return SelectedSlot >= 0 && SelectedSlot < SlotCount &&
+                    Slots[SelectedSlot] != null &&
+                    !string.IsNullOrWhiteSpace(Slots[SelectedSlot].CharacterData)
+                    ? Slots[SelectedSlot].Name : "";
             }
         }
 
         public static void ResetSelection()
         {
             EnsureLoaded();
-            lock (Sync) { SelectedSlot = -1; SaveLocked(); }
+            lock (Sync) { int previous = SelectedSlot; SelectedSlot = -1; if (!SaveLocked()) SelectedSlot = previous; }
         }
 
         private static string SafeName(string name)
@@ -5291,23 +5384,45 @@ namespace MultiplayerCampaign
             return name.Length > 32 ? name.Substring(0, 32) : name;
         }
 
-        private static void SaveLocked()
+        private static bool SaveLocked()
         {
+            string tempPath = FilePath + ".tmp";
             try
             {
                 string directory = System.IO.Path.GetDirectoryName(FilePath);
                 if (!System.IO.Directory.Exists(directory)) System.IO.Directory.CreateDirectory(directory);
-                using (var stream = new System.IO.FileStream(FilePath, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+                using (var stream = new System.IO.FileStream(tempPath, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
                 using (var writer = new System.IO.BinaryWriter(stream, System.Text.Encoding.UTF8, true))
                 {
-                    writer.Write(1); writer.Write(SelectedSlot);
+                    writer.Write(1);
+                    writer.Write(SelectedSlot);
                     for (int i = 0; i < SlotCount; i++)
                     {
-                        var s = Slots[i]; writer.Write(s != null); if (s == null) continue;
-                        writer.Write(s.Slot); writer.Write(s.CharacterId ?? ""); writer.Write(s.Name ?? "Player"); writer.Write(s.CharacterData ?? ""); writer.Write(s.CreatedUtcTicks);
+                        var s = Slots[i];
+                        writer.Write(s != null);
+                        if (s == null) continue;
+                        writer.Write(s.Slot);
+                        writer.Write(s.CharacterId ?? "");
+                        writer.Write(s.Name ?? "Player");
+                        writer.Write(s.CharacterData ?? "");
+                        writer.Write(s.CreatedUtcTicks);
                     }
+                    writer.Flush();
+                    stream.Flush(true);
                 }
-            } catch { }
+
+                if (System.IO.File.Exists(FilePath))
+                    System.IO.File.Replace(tempPath, FilePath, null);
+                else
+                    System.IO.File.Move(tempPath, FilePath);
+
+                return true;
+            }
+            catch
+            {
+                try { if (System.IO.File.Exists(tempPath)) System.IO.File.Delete(tempPath); } catch { }
+                return false;
+            }
         }
 
         private static void LoadLocked()
@@ -5324,13 +5439,24 @@ namespace MultiplayerCampaign
                     {
                         if (!reader.ReadBoolean()) { Slots[i] = null; continue; }
                         Slots[i] = new MpcFinalCharacterSlotV2
-                        { Slot = reader.ReadInt32(), CharacterId = reader.ReadString(), Name = reader.ReadString(), CharacterData = reader.ReadString(), CreatedUtcTicks = reader.ReadInt64() };
+                        {
+                            Slot = reader.ReadInt32(),
+                            CharacterId = reader.ReadString(),
+                            Name = reader.ReadString(),
+                            CharacterData = reader.ReadString(),
+                            CreatedUtcTicks = reader.ReadInt64()
+                        };
                     }
+                    if (SelectedSlot < -1 || SelectedSlot >= SlotCount) SelectedSlot = -1;
                 }
-            } catch { SelectedSlot = -1; for (int i = 0; i < SlotCount; i++) Slots[i] = null; }
+            }
+            catch
+            {
+                SelectedSlot = -1;
+                for (int i = 0; i < SlotCount; i++) Slots[i] = null;
+            }
         }
     }
-
 }
 
 namespace MultiplayerCampaignRebuildLayer
