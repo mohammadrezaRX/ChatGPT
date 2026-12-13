@@ -1838,10 +1838,10 @@ namespace MultiplayerCampaignRebuildLayer
         {
             lock (Sync)
             {
+                // Both OnGameEnd and OnSubModuleUnloaded can run for the same
+                // source Game. Keep this identity until a new transfer replaces
+                // it or the transfer is explicitly canceled/failed.
                 bool isSourceGame = _sourceGame != null && ReferenceEquals(_sourceGame, game);
-                if (isSourceGame)
-                    _sourceGame = null;
-
                 return _phase != LoadPhase.Idle || isSourceGame;
             }
         }
