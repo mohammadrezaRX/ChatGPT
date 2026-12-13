@@ -129,7 +129,13 @@ namespace MultiplayerCampaign
             MpcFinalCharacterSystemV2.EnsureLoaded();
             MpcFinalCharacterSystemV2.EnsureSelectedFromExisting();
             RefreshCharacterState();
-            StatusText = MpcNativeCharacterCreationFix.ConsumeReturnStatus();
+            string returnStatus = MpcNativeCharacterCreationFix.ConsumeReturnStatus();
+            if (!string.IsNullOrWhiteSpace(returnStatus))
+            {
+                ShowMain = false;
+                ShowCharacter = true;
+                StatusText = returnStatus;
+            }
         }
 
         [DataSourceProperty]
