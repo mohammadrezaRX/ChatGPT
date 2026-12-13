@@ -1938,7 +1938,15 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
+                // A transferred hero can be present in the save while still carrying a non-active state.
+                // Match NativeCoop: activate it before switching the local player-character pointer.
+                MpcHostPlayerEntityFactory.ActivateHero(hero);
                 ChangePlayerCharacterAction.Apply(hero);
+
+                // ChangePlayerCharacterAction can adjust the faction during rebinding.
+                // The saved guest clan remains the authoritative identity.
+                if (hero.Clan != clan)
+                    hero.Clan = clan;
 
                 MethodInfo setter = AccessTools.PropertySetter(
                     typeof(Campaign),
@@ -1948,11 +1956,18 @@ namespace MultiplayerCampaignRebuildLayer
                 if (setter != null)
                     setter.Invoke(Campaign.Current, new object[] { clan });
 
+                if (hero.Clan != clan)
+                    throw new InvalidOperationException("The joining Hero was moved out of its saved Clan during binding.");
+
                 if (Hero.MainHero != hero || MobileParty.MainParty != party)
                     throw new InvalidOperationException("Bannerlord did not switch to the joining player's campaign character.");
 
                 hostParty.IsVisible = true;
                 party.IsVisible = true;
+                if (hostParty.Party != null)
+                    hostParty.Party.SetVisualAsDirty();
+                if (party.Party != null)
+                    party.Party.SetVisualAsDirty();
 
                 /*
                  * The host owns the campaign simulation. Keep the guest
