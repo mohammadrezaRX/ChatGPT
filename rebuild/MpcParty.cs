@@ -827,6 +827,11 @@ namespace MultiplayerCampaignRebuildLayer
                 if (party == null)
                     throw new InvalidOperationException("SpawnLordParty returned null.");
 
+                // SpawnLordParty builds a normal lord party with its template's default troops.
+                // This is a player-controlled character party, so keep the Hero and remove the
+                // generated non-hero garrison instead of silently giving the guest 50+ soldiers.
+                ClearSpawnedNonHeroTroops(party);
+
                 if (!hero.IsAlive || hero.Clan != clan || clan.Leader != hero ||
                     hero.PartyBelongedTo != party || party.LeaderHero != hero ||
                     !party.IsActive)
@@ -1107,6 +1112,28 @@ namespace MultiplayerCampaignRebuildLayer
                     "[!] Could not explicitly activate the joining Hero: " + ex.Message
                 );
             }
+        }
+
+        private static void ClearSpawnedNonHeroTroops(MobileParty party)
+        {
+            if (party == null || party.MemberRoster == null)
+                return;
+
+            int generatedTroops = party.MemberRoster.TotalRegulars;
+            if (generatedTroops > 0)
+                party.MemberRoster.RemoveNumberOfNonHeroTroopsRandomly(generatedTroops);
+
+            int remainingTroops = party.MemberRoster.TotalRegulars;
+            if (remainingTroops != 0)
+                throw new InvalidOperationException(
+                    "The guest party still contains " + remainingTroops +
+                    " generated non-hero troops after cleanup."
+                );
+
+            HostConsole.WriteLine(
+                "[*] Cleared " + generatedTroops +
+                " default troops from the joining player's party; Hero/companions were preserved."
+            );
         }
 
         public static void ApplyHumanControl(MobileParty party)
