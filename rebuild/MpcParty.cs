@@ -1116,6 +1116,8 @@ namespace MultiplayerCampaignRebuildLayer
 
             // Real campaign parties are rendered by Bannerlord's normal map-party system.
             party.IsVisible = true;
+            if (party.Party != null)
+                party.Party.SetVisualAsDirty();
 
             if (party.Ai == null)
                 return;
@@ -1347,6 +1349,8 @@ namespace MultiplayerCampaignRebuildLayer
                 party.CurrentSettlement != null || party.MapEvent != null)
             {
                 party.Position = new CampaignVec2(target, onLand);
+                if (party.Party != null)
+                    party.Party.SetVisualAsDirty();
                 track.Velocity = Vec2.Zero;
                 track.Gliding = false;
                 Gliding.Remove(party);
@@ -1392,6 +1396,8 @@ namespace MultiplayerCampaignRebuildLayer
                     party.CurrentSettlement != null || party.MapEvent != null)
                 {
                     party.Position = new CampaignVec2(track.Target, track.OnLand);
+                    if (party.Party != null)
+                        party.Party.SetVisualAsDirty();
                     track.Gliding = false;
                     Gliding.RemoveAt(i);
                 }
@@ -1401,6 +1407,8 @@ namespace MultiplayerCampaignRebuildLayer
                         position + delta.Normalized() * step,
                         track.OnLand
                     );
+                    if (party.Party != null)
+                        party.Party.SetVisualAsDirty();
                 }
             }
         }
