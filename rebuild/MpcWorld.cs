@@ -1821,6 +1821,7 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _lastError;
         private static bool _endGameRequested;
         private static Game _sourceGame;
+        private static bool _transferredClientSessionActive;
         private static DateTime _campaignLoadStartedUtc;
         private static float _returnedToMenuStableSeconds;
         private static bool _returnedToMenuReported;
@@ -1838,11 +1839,28 @@ namespace MultiplayerCampaignRebuildLayer
         {
             lock (Sync)
             {
-                // Both OnGameEnd and OnSubModuleUnloaded can run for the same
-                // source Game. Keep this identity until a new transfer replaces
-                // it or the transfer is explicitly canceled/failed.
                 bool isSourceGame = _sourceGame != null && ReferenceEquals(_sourceGame, game);
                 return _phase != LoadPhase.Idle || isSourceGame;
+            }
+        }
+
+        public static bool ShouldPreserveConnectionOnSubModuleUnload()
+        {
+            lock (Sync)
+            {
+                // The module can unload while Bannerlord swaps the source Game
+                // for the newly loaded host campaign. The transfer phase may
+                // already be complete, but the multiplayer TCP session is live.
+                return _phase != LoadPhase.Idle || _transferredClientSessionActive;
+            }
+        }
+
+        public static void MarkTransferredSessionEnded()
+        {
+            lock (Sync)
+            {
+                _transferredClientSessionActive = false;
+                _sourceGame = null;
             }
         }
 
@@ -1882,6 +1900,7 @@ namespace MultiplayerCampaignRebuildLayer
                     return false;
 
                 _sourceGame = Game.Current;
+                _transferredClientSessionActive = false;
 
                 try
                 {
@@ -1935,6 +1954,7 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 _phase = LoadPhase.Idle;
                 _sourceGame = null;
+                _transferredClientSessionActive = false;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
@@ -2295,6 +2315,10 @@ namespace MultiplayerCampaignRebuildLayer
 
                 lock (Sync)
                 {
+                    // Transfer is complete, but the guest's multiplayer
+                    // session now belongs to the live campaign, not the loader.
+                    _sourceGame = null;
+                    _transferredClientSessionActive = true;
                     _phase = LoadPhase.Idle;
                     _heroId = "";
                     _clanId = "";
@@ -2328,6 +2352,7 @@ namespace MultiplayerCampaignRebuildLayer
                 failedPhase = _phase;
                 _phase = LoadPhase.Idle;
                 _sourceGame = null;
+                _transferredClientSessionActive = false;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
