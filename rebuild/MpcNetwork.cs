@@ -462,8 +462,8 @@ internal sealed class HostClientConnection
         );
 
         /*
-         * The client uses its own matching MCC save.
-         * The welcome packet binds it to this host's session ID.
+         * The client does not load a local MCC save. After registration,
+         * the Host sends its authoritative campaign save over this connection.
          */
     }
 
@@ -1629,34 +1629,12 @@ public static class MultiplayerSessionStartup
                     ip.Trim()
                 );
 
-            if (Campaign.Current != null)
-            {
-                MultiplayerCampaignSubModule
-                    .StartClientIfReady();
+            // Connect from the main menu. The client never loads its local MCC slot;
+            // it waits for the single authoritative campaign snapshot from the Host.
+            MultiplayerCampaignSubModule
+                .StartClientIfReady();
 
-                return true;
-            }
-
-            bool loadStarted =
-                MultiplayerCampaignSubModule
-                    .LoadClientCampaign();
-
-            if (!loadStarted)
-            {
-                MultiplayerCampaignSubModule
-                    .CancelClientRequest();
-
-                MultiplayerCampaignGameState
-                    .Reset();
-
-                MultiplayerSessionState
-                    .Reset();
-
-                MultiplayerConnectionStatus
-                    .Reset();
-            }
-
-            return loadStarted;
+            return true;
         }
         catch (Exception ex)
         {
@@ -11022,24 +11000,8 @@ internal static class MpcNetworkReconnectController
         }
     }
 
-    [HarmonyPatch(typeof(MultiplayerCampaign.MultiplayerCampaignBehavior), "OnCampaignTick")]
-    internal static class MpcNetworkRuntimeCampaignTickPatch
-    {
-        private static void Postfix(float dt)
-        {
-            try
-            {
-                MpcNetworkRuntime.Tick(dt);
-            }
-            catch (Exception ex)
-            {
-                HostConsole.WriteLine(
-                    "[!] Multiplayer sync tick failed: " +
-                    ex.Message
-                );
-            }
-        }
-    }
+    // MpcNetworkRuntime is pumped from MultiplayerCampaignSubModule.OnApplicationTick.
+    // It must not depend on Campaign.Tick because the guest's Campaign clock is paused.
 
     [HarmonyPatch(typeof(MultiplayerNetworkClient), "SendLocalPlayerState")]
     internal static class MpcDisableLegacySnapshotSenderPatch
