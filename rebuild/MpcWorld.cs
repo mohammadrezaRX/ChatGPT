@@ -1750,8 +1750,18 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                HostConsole.WriteLine("[*] Closing the local campaign to load the authoritative host save...");
-                MBGameManager.EndGame();
+                // Connecting from the main menu is the normal path; there is no
+                // client-local MCC campaign to close before loading the Host save.
+                if (Campaign.Current != null || Game.Current != null)
+                {
+                    HostConsole.WriteLine("[*] Closing the current local game before loading the authoritative host save...");
+                    MBGameManager.EndGame();
+                }
+                else
+                {
+                    HostConsole.WriteLine("[*] Client is at the main menu; loading the authoritative host save directly.");
+                }
+
                 return true;
             }
             catch (Exception ex)
@@ -2339,15 +2349,70 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static FieldInfo _trackerTicksField;
 
+        private static FieldInfo FindFieldInHierarchy(Type type, string fieldName)
+        {
+            while (type != null)
+            {
+                FieldInfo field = type.GetField(
+                    fieldName,
+                    Any | BindingFlags.DeclaredOnly
+                );
+
+                if (field != null)
+                    return field;
+
+                type = type.BaseType;
+            }
+
+            return null;
+        }
+
+        private static FieldInfo GetTrackerTicksField(object tracker)
+        {
+            if (tracker == null)
+                return null;
+
+            Type trackerType = tracker.GetType();
+            if (_trackerTicksField != null &&
+                _trackerTicksField.DeclaringType != null &&
+                _trackerTicksField.DeclaringType.IsAssignableFrom(trackerType))
+                return _trackerTicksField;
+
+            _trackerTicksField = FindFieldInHierarchy(
+                trackerType,
+                "_numTicks"
+            );
+
+            return _trackerTicksField;
+        }
+
         public static long GetTicks()
         {
+            try
+            {
+                if (Campaign.Current != null && MapTimeTrackerProperty != null)
+                {
+                    object tracker = MapTimeTrackerProperty.GetValue(Campaign.Current);
+                    FieldInfo field = GetTrackerTicksField(tracker);
+                    if (field != null)
+                    {
+                        object raw = field.GetValue(tracker);
+                        if (raw != null)
+                            return Convert.ToInt64(raw);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
             try
             {
                 if (NumTicksProperty == null)
                     return 0L;
 
                 object value = NumTicksProperty.GetValue(CampaignTime.Now);
-                return value is long ticks ? ticks : 0L;
+                return value != null ? Convert.ToInt64(value) : 0L;
             }
             catch
             {
@@ -2359,27 +2424,23 @@ namespace MultiplayerCampaignRebuildLayer
         {
             try
             {
-                if (Campaign.Current == null || MapTimeTrackerProperty == null)
+                if (ticks < 0 || Campaign.Current == null ||
+                    MapTimeTrackerProperty == null)
                     return false;
 
-                object tracker =
-                    MapTimeTrackerProperty.GetValue(Campaign.Current);
-
+                object tracker = MapTimeTrackerProperty.GetValue(Campaign.Current);
                 if (tracker == null)
                     return false;
 
-                if (_trackerTicksField == null)
-                {
-                    _trackerTicksField = tracker.GetType().GetField(
-                        "_numTicks",
-                        Any
-                    );
-                }
-
-                if (_trackerTicksField == null)
+                FieldInfo field = GetTrackerTicksField(tracker);
+                if (field == null)
                     return false;
 
-                _trackerTicksField.SetValue(tracker, ticks);
+                object converted = field.FieldType == typeof(long)
+                    ? (object)ticks
+                    : Convert.ChangeType(ticks, field.FieldType);
+
+                field.SetValue(tracker, converted);
                 return true;
             }
             catch
