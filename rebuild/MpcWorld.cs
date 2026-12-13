@@ -1701,6 +1701,7 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _clanId;
         private static string _partyId;
         private static string _lastError;
+        private static bool _endGameRequested;
 
         private static string BuildSavePath(string saveName)
         {
@@ -1755,6 +1756,7 @@ namespace MultiplayerCampaignRebuildLayer
                     _clanId = clanId;
                     _partyId = partyId;
                     _lastError = null;
+                    _endGameRequested = false;
                     _phase = Campaign.Current != null || Game.Current != null
                         ? LoadPhase.EndingCampaign
                         : LoadPhase.WaitingForMenu;
@@ -1788,6 +1790,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _lastError = null;
                 _menuStableSeconds = 0f;
                 _clientSaveName = null;
+                _endGameRequested = false;
             }
 
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
@@ -1807,8 +1810,13 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (networkClient == null || !networkClient.IsConnected)
             {
+                bool endGameWasRequested;
+                lock (Sync)
+                    endGameWasRequested = _endGameRequested;
+
                 Fail("The host disconnected before the campaign transfer finished.");
-                if (Campaign.Current != null)
+                if (!endGameWasRequested &&
+                    (Campaign.Current != null || Game.Current != null))
                 {
                     try { MBGameManager.EndGame(); } catch { }
                 }
@@ -1823,24 +1831,46 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (phase == LoadPhase.EndingCampaign)
             {
+                bool requestEndGame = false;
+                lock (Sync)
+                {
+                    if (_phase != LoadPhase.EndingCampaign)
+                        return;
+
+                    if (!_endGameRequested)
+                    {
+                        _endGameRequested = true;
+                        requestEndGame = true;
+                    }
+                }
+
                 try
                 {
-                    lock (Sync)
-                    {
-                        if (_phase != LoadPhase.EndingCampaign)
-                            return;
-
-                        _phase = LoadPhase.WaitingForMenu;
-                        _phaseStartedUtc = DateTime.UtcNow;
-                        _menuStableSeconds = 0f;
-                    }
-
-                    if (Game.Current != null)
+                    if (requestEndGame &&
+                        (Game.Current != null || Campaign.Current != null))
                     {
                         HostConsole.WriteLine(
-                            "[*] Closing the local campaign on the application tick..."
+                            "[*] Requesting asynchronous campaign shutdown; waiting for the game manager to finish..."
                         );
                         MBGameManager.EndGame();
+                    }
+
+                    if (MpcNativeCharacterCreationFix.IsAtStableMainMenu())
+                    {
+                        lock (Sync)
+                        {
+                            if (_phase == LoadPhase.EndingCampaign)
+                            {
+                                _phase = LoadPhase.WaitingForMenu;
+                                _phaseStartedUtc = DateTime.UtcNow;
+                                _menuStableSeconds = 0f;
+                                _endGameRequested = false;
+                            }
+                        }
+
+                        HostConsole.WriteLine(
+                            "[+] Campaign shutdown completed; main menu is stable."
+                        );
                     }
                 }
                 catch (Exception ex)
@@ -1910,11 +1940,7 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static bool IsAtMainMenu()
         {
-            if (Game.Current != null)
-                return false;
-
-            GameStateManager manager = GameStateManager.Current;
-            return manager != null && manager.ActiveState is InitialState;
+            return MpcNativeCharacterCreationFix.IsAtStableMainMenu();
         }
 
         private static void TryBindGuestHero()
@@ -2050,6 +2076,7 @@ namespace MultiplayerCampaignRebuildLayer
                     _clanId = "";
                     _partyId = "";
                     _clientSaveName = null;
+                    _endGameRequested = false;
                 }
 
                 HostConsole.WriteLine(
@@ -2078,6 +2105,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _clanId = "";
                 _partyId = "";
                 _clientSaveName = null;
+                _endGameRequested = false;
             }
 
             HostConsole.WriteLine("[!] " + message);
