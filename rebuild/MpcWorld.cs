@@ -1702,6 +1702,9 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _partyId;
         private static string _lastError;
         private static bool _endGameRequested;
+        private static DateTime _campaignLoadStartedUtc;
+        private static float _returnedToMenuStableSeconds;
+        private static bool _returnedToMenuReported;
 
         internal static bool IsTransferPending
         {
@@ -1771,6 +1774,10 @@ namespace MultiplayerCampaignRebuildLayer
                         : LoadPhase.WaitingForMenu;
                     _phaseStartedUtc = DateTime.UtcNow;
                     _menuStableSeconds = 0f;
+                    _campaignLoadStartedUtc = DateTime.MinValue;
+                    _returnedToMenuStableSeconds = 0f;
+                    _returnedToMenuReported = false;
+                    MpcSandboxLoadDiagnostics.Reset();
 
                     MultiplayerCampaignSubModule.BeginTransferredWorldLoad();
                 }
@@ -1800,6 +1807,9 @@ namespace MultiplayerCampaignRebuildLayer
                 _menuStableSeconds = 0f;
                 _clientSaveName = null;
                 _endGameRequested = false;
+                _campaignLoadStartedUtc = DateTime.MinValue;
+                _returnedToMenuStableSeconds = 0f;
+                _returnedToMenuReported = false;
             }
 
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
@@ -1934,6 +1944,9 @@ namespace MultiplayerCampaignRebuildLayer
                     {
                         _phase = LoadPhase.WaitingForCampaign;
                         _phaseStartedUtc = DateTime.UtcNow;
+                        _campaignLoadStartedUtc = DateTime.UtcNow;
+                        _returnedToMenuStableSeconds = 0f;
+                        _returnedToMenuReported = false;
                     }
 
                     HostConsole.WriteLine("[*] Starting the received host campaign...");
@@ -1950,6 +1963,33 @@ namespace MultiplayerCampaignRebuildLayer
             if (phase == LoadPhase.WaitingForCampaign ||
                 phase == LoadPhase.BindingPlayer)
             {
+                if (phase == LoadPhase.WaitingForCampaign && Campaign.Current == null)
+                {
+                    bool stableMainMenu = MpcNativeCharacterCreationFix.IsAtStableMainMenu();
+                    bool loadHasHadTimeToStart = _campaignLoadStartedUtc != DateTime.MinValue &&
+                        (DateTime.UtcNow - _campaignLoadStartedUtc).TotalSeconds >= 3.0;
+
+                    if (stableMainMenu && loadHasHadTimeToStart)
+                    {
+                        _returnedToMenuStableSeconds += Math.Max(0f, Math.Min(0.5f, dt));
+                        if (_returnedToMenuStableSeconds >= 1.0f && !_returnedToMenuReported)
+                        {
+                            _returnedToMenuReported = true;
+                            MultiplayerNetworkClient currentClient = MultiplayerNetworkClient.Instance;
+                            HostConsole.WriteLine(
+                                "[!] [LOAD TRACE] Bannerlord returned to the stable Main Menu before Campaign initialization completed. " +
+                                "TCP=" + (currentClient != null && currentClient.IsConnected) +
+                                ", Game=" + (Game.Current == null ? "null" : Game.Current.GetType().Name) +
+                                ", Manager=" + (MBGameManager.Current == null ? "null" : MBGameManager.Current.GetType().Name)
+                            );
+                        }
+                    }
+                    else
+                    {
+                        _returnedToMenuStableSeconds = 0f;
+                    }
+                }
+
                 if (Campaign.Current == null || Hero.MainHero == null ||
                     MobileParty.MainParty == null)
                     return;
@@ -2121,8 +2161,10 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void Fail(string message)
         {
+            LoadPhase failedPhase;
             lock (Sync)
             {
+                failedPhase = _phase;
                 _phase = LoadPhase.Idle;
                 _heroId = "";
                 _clanId = "";
@@ -2131,7 +2173,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _endGameRequested = false;
             }
 
-            HostConsole.WriteLine("[!] " + message);
+            HostConsole.WriteLine("[!] Transfer failed in phase " + failedPhase + ": " + message);
             CampaignMessageFeed.Show(message);
 
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
@@ -2192,6 +2234,148 @@ namespace MultiplayerCampaignRebuildLayer
     }
 }
 
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    // Records the actual native Sandbox loading phase. Save transfer completion
+    // alone does not prove that the engine accepted and initialized the campaign.
+    [HarmonyPatch]
+    internal static class MpcSandboxLoadDiagnostics
+    {
+        private static readonly object Sync = new object();
+        private static string LastTransition = "";
+
+        internal static void Reset()
+        {
+            lock (Sync)
+                LastTransition = "";
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(SandBoxGameManager), "DoLoadingForGameManager");
+        }
+
+        private static void Prefix(object[] __args)
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            string step = __args != null && __args.Length > 0
+                ? Convert.ToString(__args[0])
+                : "<unknown>";
+
+            lock (Sync)
+            {
+                if (string.Equals(LastTransition, "ENTER:" + step, StringComparison.Ordinal))
+                    return;
+
+                LastTransition = "ENTER:" + step;
+            }
+
+            HostConsole.WriteLine("[LOAD TRACE] Sandbox loading entered: " + step);
+        }
+
+        private static void Postfix(object[] __args)
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            string step = __args != null && __args.Length > 0
+                ? Convert.ToString(__args[0])
+                : "<unknown>";
+            string next = __args != null && __args.Length > 1
+                ? Convert.ToString(__args[1])
+                : "<unknown>";
+            string transition = step + " -> " + next;
+
+            lock (Sync)
+            {
+                if (string.Equals(LastTransition, transition, StringComparison.Ordinal))
+                    return;
+
+                LastTransition = transition;
+            }
+
+            HostConsole.WriteLine("[LOAD TRACE] Sandbox loading transition: " + transition);
+        }
+
+        private static Exception Finalizer(Exception __exception, object[] __args)
+        {
+            if (__exception != null && MpcClientCampaignTransfer.IsTransferPending)
+            {
+                string step = __args != null && __args.Length > 0
+                    ? Convert.ToString(__args[0])
+                    : "<unknown>";
+                HostConsole.WriteLine(
+                    "[!] [LOAD TRACE] Exception in Sandbox loading step " +
+                    step + ": " + __exception
+                );
+            }
+
+            return __exception;
+        }
+    }
+
+    [HarmonyPatch(typeof(SandBoxGameManager), "OnLoadFinished")]
+    internal static class MpcSandboxLoadFinishedDiagnostics
+    {
+        private static void Prefix()
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            HostConsole.WriteLine(
+                "[LOAD TRACE] SandBoxGameManager.OnLoadFinished entered. Campaign=" +
+                (Campaign.Current != null) +
+                ", MainHero=" + (Hero.MainHero != null) +
+                ", MainParty=" + (MobileParty.MainParty != null)
+            );
+        }
+
+        private static void Postfix()
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            string activeState = "<unknown>";
+            try
+            {
+                activeState = Game.Current != null &&
+                    Game.Current.GameStateManager != null &&
+                    Game.Current.GameStateManager.ActiveState != null
+                    ? Game.Current.GameStateManager.ActiveState.GetType().Name
+                    : "null";
+            }
+            catch (Exception ex)
+            {
+                activeState = "state-read-error:" + ex.GetType().Name;
+            }
+
+            HostConsole.WriteLine(
+                "[LOAD TRACE] SandBoxGameManager.OnLoadFinished completed. Campaign=" +
+                (Campaign.Current != null) +
+                ", MainHero=" + (Hero.MainHero != null) +
+                ", MainParty=" + (MobileParty.MainParty != null) +
+                ", ActiveState=" + activeState
+            );
+        }
+
+        private static Exception Finalizer(Exception __exception)
+        {
+            if (__exception != null && MpcClientCampaignTransfer.IsTransferPending)
+            {
+                HostConsole.WriteLine(
+                    "[!] [LOAD TRACE] Exception in SandBoxGameManager.OnLoadFinished: " +
+                    __exception
+                );
+            }
+
+            return __exception;
+        }
+    }
+}
 
 namespace MultiplayerCampaignRebuildLayer
 {
