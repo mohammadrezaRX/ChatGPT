@@ -24,6 +24,7 @@ using HarmonyLib;
 // Thematic MPC module. Original declarations are preserved and grouped by responsibility.
 
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.CharacterDevelopment;
 using BinaryReader = System.IO.BinaryReader;
 using HarmonyLib;
 using Helpers;
@@ -125,8 +126,10 @@ namespace MultiplayerCampaign
         {
             MultiplayerNetworkClient.Instance.SetViewModel(this);
             _playerName = LocalPlayerState.GetDisplayName();
-            MpcCharacterSlots.EnsureSelectedFromExisting();
+            MpcFinalCharacterSystemV2.EnsureLoaded();
+            MpcFinalCharacterSystemV2.EnsureSelectedFromExisting();
             RefreshCharacterState();
+            StatusText = MpcNativeCharacterCreationFix.ConsumeReturnStatus();
         }
 
         [DataSourceProperty]
@@ -150,10 +153,22 @@ namespace MultiplayerCampaign
             set { if (_characterName == value) return; _characterName = value; OnPropertyChangedWithValue(value, nameof(CharacterName)); }
         }
 
-        [DataSourceProperty] public string Slot1Name { get { return MpcCharacterSlots.GetName(0); } }
-        [DataSourceProperty] public string Slot2Name { get { return MpcCharacterSlots.GetName(1); } }
-        [DataSourceProperty] public string Slot3Name { get { return MpcCharacterSlots.GetName(2); } }
-        [DataSourceProperty] public bool HasSelectedCharacter { get { return MpcCharacterSlots.HasSelectedCharacter; } }
+        [DataSourceProperty] public string Slot1Name { get { return GetSlotLabel(0); } }
+        [DataSourceProperty] public string Slot2Name { get { return GetSlotLabel(1); } }
+        [DataSourceProperty] public string Slot3Name { get { return GetSlotLabel(2); } }
+        [DataSourceProperty] public bool HasSelectedCharacter { get { return MpcFinalCharacterSystemV2.HasSelection; } }
+        [DataSourceProperty] public string SelectedSlotText
+        {
+            get
+            {
+                int slot = MpcFinalCharacterSystemV2.Selected;
+                if (slot < 0 || slot > 2) return "NO CHARACTER SLOT SELECTED";
+                string name = MpcFinalCharacterSystemV2.GetName(slot);
+                return string.IsNullOrWhiteSpace(name)
+                    ? "SELECTED SLOT " + (slot + 1) + " IS EMPTY — CREATE A CHARACTER"
+                    : "SELECTED: " + name;
+            }
+        }
 
         [DataSourceProperty]
         public string StatusText
@@ -162,10 +177,7 @@ namespace MultiplayerCampaign
             set { if (_statusText == value) return; _statusText = value; OnPropertyChangedWithValue(value, nameof(StatusText)); }
         }
 
-        public void SetStatus(string text)
-        {
-            StatusText = text;
-        }
+        public void SetStatus(string text) { StatusText = text; }
 
         [DataSourceProperty]
         public bool ShowMain
@@ -198,15 +210,15 @@ namespace MultiplayerCampaign
         public void ExecuteOpenCreate()
         {
             ShowMain = false; ShowCharacter = true; ShowCreate = false; ShowJoin = false;
-            StatusText = "CREATE OR SELECT A CHARACTER";
+            StatusText = "SELECT A SLOT, THEN CREATE YOUR CHARACTER";
             RefreshCharacterState();
         }
 
         public void ExecuteOpenJoin()
         {
-            MpcCharacterSlots.EnsureSelectedFromExisting();
+            MpcFinalCharacterSystemV2.EnsureSelectedFromExisting();
             RefreshCharacterState();
-            if (!MpcCharacterSlots.HasSelectedCharacter)
+            if (!MpcFinalCharacterSystemV2.HasSelection)
             {
                 ShowMain = false; ShowCharacter = true; ShowCreate = false; ShowJoin = false;
                 StatusText = "CREATE OR SELECT A CHARACTER BEFORE JOINING";
@@ -223,7 +235,7 @@ namespace MultiplayerCampaign
 
         public void ExecuteBackToJoin()
         {
-            if (!MpcCharacterSlots.HasSelectedCharacter)
+            if (!MpcFinalCharacterSystemV2.HasSelection)
             {
                 ShowCharacter = true; ShowJoin = false;
                 StatusText = "CREATE OR SELECT A CHARACTER BEFORE JOINING";
@@ -244,19 +256,35 @@ namespace MultiplayerCampaign
 
         private void SelectCharacterSlot(int slot)
         {
-            MpcCharacterSlots.Select(slot);
-            CharacterName = MpcCharacterSlots.GetName(slot);
-            if (CharacterName == "Empty Slot") CharacterName = "";
+            if (!MpcFinalCharacterSystemV2.SelectSlot(slot))
+            {
+                StatusText = "COULD NOT SAVE SLOT SELECTION";
+                return;
+            }
+
+            CharacterName = MpcFinalCharacterSystemV2.GetName(slot);
             RefreshCharacterBindings();
-            StatusText = "CHARACTER SLOT " + (slot + 1) + " SELECTED";
+            StatusText = string.IsNullOrWhiteSpace(CharacterName)
+                ? "EMPTY SLOT " + (slot + 1) + " SELECTED — READY TO CREATE"
+                : "SELECTED CHARACTER: " + CharacterName;
         }
 
         public void ExecuteCreateCharacter()
         {
-            if (MpcCharacterSlots.SelectedSlot < 0)
-                MpcCharacterSlots.Select(0);
+            int slot = MpcFinalCharacterSystemV2.Selected;
+            if (slot < 0 || slot > 2)
+            {
+                slot = 0;
+                if (!MpcFinalCharacterSystemV2.SelectSlot(slot))
+                {
+                    StatusText = "COULD NOT SELECT CHARACTER SLOT";
+                    return;
+                }
+            }
 
-            StatusText = "OPENING BANNERLORD CHARACTER CREATION...";
+            StatusText = MpcFinalCharacterSystemV2.HasSlot(slot)
+                ? "OPENING CHARACTER CREATOR — THIS SLOT WILL BE REPLACED"
+                : "OPENING BANNERLORD CHARACTER CREATOR...";
             MpcNativeCharacterCreationFix.RequestNativeCharacterCreation();
         }
 
@@ -277,8 +305,8 @@ namespace MultiplayerCampaign
 
         public void ExecuteJoinHost()
         {
-            MpcCharacterSlots.EnsureSelectedFromExisting();
-            if (!MpcCharacterSlots.HasSelectedCharacter)
+            MpcFinalCharacterSystemV2.EnsureSelectedFromExisting();
+            if (!MpcFinalCharacterSystemV2.HasSelection)
             {
                 ShowMain = false; ShowCharacter = true; ShowJoin = false;
                 StatusText = "CREATE OR SELECT A CHARACTER BEFORE JOINING";
@@ -292,27 +320,24 @@ namespace MultiplayerCampaign
                 return;
             }
 
-            string character = MpcCharacterSlots.GetName(MpcCharacterSlots.SelectedSlot);
-            if (string.IsNullOrWhiteSpace(character) || character == "Empty Slot")
+            string character = MpcFinalCharacterSystemV2.GetSelectedName();
+            if (string.IsNullOrWhiteSpace(character))
             {
                 ShowCharacter = true; ShowJoin = false;
                 StatusText = "CREATE OR SELECT A CHARACTER BEFORE JOINING";
                 return;
             }
 
+            // The profile is now locally selected. Host-save character binding is a separate next step.
             LocalPlayerState.SetDisplayName(character);
             PlayerName = character;
             StatusText = "LOADING LOCAL MCC...";
-            if (!MultiplayerSessionStartup.StartClient(
-                    IpAddress.Trim()))
-            {
+            if (!MultiplayerSessionStartup.StartClient(IpAddress.Trim()))
                 StatusText = "MCC LOAD FAILED";
-            }
         }
 
         public void UpdateNetwork()
         {
-            MpcNativeCharacterCreationFix.ProcessPending();
             MultiplayerNetworkClient.Instance.Update();
             if (MultiplayerNetworkClient.Instance.ConsumeWorldReady())
             {
@@ -321,11 +346,19 @@ namespace MultiplayerCampaign
             }
         }
 
+        private static string GetSlotLabel(int slot)
+        {
+            string name = MpcFinalCharacterSystemV2.GetName(slot);
+            string label = "SLOT " + (slot + 1) + "  —  ";
+            if (string.IsNullOrWhiteSpace(name)) return label + "EMPTY";
+            if (MpcFinalCharacterSystemV2.Selected == slot) return label + name + "  [SELECTED]";
+            return label + name;
+        }
+
         private void RefreshCharacterState()
         {
-            int selected = MpcCharacterSlots.SelectedSlot;
-            CharacterName = selected >= 0 ? MpcCharacterSlots.GetName(selected) : "";
-            if (CharacterName == "Empty Slot") CharacterName = "";
+            int selected = MpcFinalCharacterSystemV2.Selected;
+            CharacterName = selected >= 0 ? MpcFinalCharacterSystemV2.GetName(selected) : "";
             RefreshCharacterBindings();
         }
 
@@ -335,9 +368,9 @@ namespace MultiplayerCampaign
             OnPropertyChanged(nameof(Slot2Name));
             OnPropertyChanged(nameof(Slot3Name));
             OnPropertyChanged(nameof(HasSelectedCharacter));
+            OnPropertyChanged(nameof(SelectedSlotText));
         }
     }
-
 
     [HarmonyPatch(typeof(InitialMenuVM), "RefreshMenuOptions")]
     public static class InitialMenuPatch
@@ -441,205 +474,177 @@ namespace MultiplayerCampaign
 internal static class MpcNativeCharacterCreationFix
     {
         private static readonly object Sync = new object();
-        private static bool _pending;
+        private static bool _pendingStart;
         private static bool _opening;
+        private static bool _profileActive;
+        private static bool _exitPending;
+        private static bool _waitingForMenu;
+        private static int _menuWaitTicks;
         private static DateTime _requestUtc;
+        private static string _returnStatus = "";
+
+        public static bool IsProfileCreationActive
+        {
+            get { lock (Sync) return _profileActive; }
+        }
 
         public static void RequestNativeCharacterCreation()
         {
+            int slot = MpcFinalCharacterSystemV2.Selected;
+            if (slot < 0 || slot > 2)
+            {
+                slot = 0;
+                MpcFinalCharacterSystemV2.SelectSlot(slot);
+            }
+
             lock (Sync)
             {
-                _pending = true;
+                _pendingStart = true;
                 _opening = false;
+                _profileActive = true;
+                _exitPending = false;
+                _waitingForMenu = false;
                 _requestUtc = DateTime.UtcNow;
+                _returnStatus = "";
             }
         }
 
-        public static void ProcessPending()
+        public static string ConsumeReturnStatus()
         {
             lock (Sync)
             {
-                if (!_pending || _opening)
-                    return;
-
-                if ((DateTime.UtcNow - _requestUtc).TotalSeconds > 15.0)
-                {
-                    _pending = false;
-                    return;
-                }
-            }
-
-            Game game = Game.Current;
-            if (game == null)
-                return;
-
-            GameStateManager manager = game.GameStateManager;
-            if (manager == null)
-                return;
-
-            Type stateType = FindCharacterCreationStateType();
-            if (stateType == null)
-            {
-                lock (Sync)
-                {
-                    _opening = false;
-                }
-
-                HostConsole.WriteLine("[!] Bannerlord CharacterCreationState type was not found.");
-                return;
-            }
-
-            lock (Sync)
-            {
-                if (!_pending || _opening)
-                    return;
-
-                _opening = true;
-                _pending = false;
-            }
-
-            try
-            {
-                MethodInfo createState = FindCreateStateMethod(manager.GetType());
-                if (createState == null)
-                    throw new MissingMethodException("GameStateManager.CreateState<T> was not found.");
-
-                MethodInfo closedCreateState =
-                    createState.MakeGenericMethod(stateType);
-
-                object state =
-                    closedCreateState.Invoke(
-                        manager,
-                        null
-                    );
-
-                if (state == null)
-                    throw new InvalidOperationException("Bannerlord CharacterCreationState could not be created.");
-
-                MethodInfo cleanAndPush = null;
-                MethodInfo[] managerMethods =
-                    manager.GetType().GetMethods(
-                        BindingFlags.Instance |
-                        BindingFlags.Public |
-                        BindingFlags.NonPublic
-                    );
-
-                for (int i = 0; i < managerMethods.Length; i++)
-                {
-                    MethodInfo candidate = managerMethods[i];
-                    if (candidate == null ||
-                        candidate.Name != "CleanAndPushState")
-                        continue;
-
-                    ParameterInfo[] parameters = candidate.GetParameters();
-                    if (parameters.Length != 2 ||
-                        parameters[1].ParameterType != typeof(int))
-                        continue;
-
-                    if (!parameters[0].ParameterType.IsAssignableFrom(stateType))
-                        continue;
-
-                    cleanAndPush = candidate;
-                    break;
-                }
-
-                if (cleanAndPush == null)
-                    throw new MissingMethodException("GameStateManager.CleanAndPushState was not found.");
-
-                cleanAndPush.Invoke(
-                    manager,
-                    new object[] { state, 0 }
-                );
-
-                HostConsole.WriteLine("[*] Native Bannerlord Character Creation opened.");
-            }
-            catch (Exception ex)
-            {
-                lock (Sync)
-                {
-                    _opening = false;
-                }
-
-                try
-                {
-                    HostConsole.WriteLine("[!] Native Character Creation failed: " + ex.Message);
-                }
-                catch
-                {
-                }
+                string value = _returnStatus;
+                _returnStatus = "";
+                return value ?? "";
             }
         }
 
-        internal static Type FindCharacterCreationStateType()
+        public static void Tick()
         {
-            Type type = AccessTools.TypeByName("CharacterCreationState");
-            if (type != null)
-                return type;
+            bool shouldStart = false;
+            bool shouldExit = false;
+            bool shouldReturn = false;
 
-            string[] names =
+            lock (Sync)
             {
-                "TaleWorlds.CampaignSystem.CharacterCreationContent.CharacterCreationState",
-                "TaleWorlds.CampaignSystem.CharacterCreationState",
-                "TaleWorlds.CampaignSystem.CharacterCreation.CharacterCreationState",
-                "TaleWorlds.MountAndBlade.CharacterCreationState",
-                "SandBox.CharacterCreationState"
-            };
-
-            for (int i = 0; i < names.Length; i++)
-            {
-                type = AccessTools.TypeByName(names[i]);
-                if (type != null)
-                    return type;
-            }
-
-            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-            for (int i = 0; i < assemblies.Length; i++)
-            {
-                try
+                if (_pendingStart && !_opening)
                 {
-                    Type[] types = assemblies[i].GetTypes();
-                    for (int j = 0; j < types.Length; j++)
+                    if ((DateTime.UtcNow - _requestUtc).TotalSeconds > 90.0)
                     {
-                        if (types[j] != null && types[j].Name == "CharacterCreationState")
-                            return types[j];
+                        _pendingStart = false;
+                        _profileActive = false;
+                        _returnStatus = "CHARACTER CREATION START TIMED OUT";
+                    }
+                    else
+                    {
+                        _pendingStart = false;
+                        _opening = true;
+                        shouldStart = true;
                     }
                 }
-                catch
+
+                if (_exitPending)
                 {
+                    _exitPending = false;
+                    shouldExit = true;
+                }
+
+                if (_waitingForMenu && Campaign.Current == null)
+                {
+                    _menuWaitTicks++;
+                    if (_menuWaitTicks >= 4)
+                    {
+                        _waitingForMenu = false;
+                        shouldReturn = true;
+                    }
                 }
             }
 
-            return null;
+            if (shouldStart)
+            {
+                try
+                {
+                    if (Campaign.Current != null)
+                        throw new InvalidOperationException("Exit the current campaign before creating a local MPC character.");
+
+                    // This is the same entry path used by Bannerlord's own Sandbox new-campaign flow.
+                    ScreenManager.PopScreen();
+                    MBGameManager.StartNewGame(
+                        new SandBoxGameManager(() => new Campaign(CampaignGameMode.Campaign)));
+
+                    HostConsole.WriteLine("[*] Started a temporary Sandbox campaign for native character creation.");
+                }
+                catch (Exception ex)
+                {
+                    lock (Sync)
+                    {
+                        _opening = false;
+                        _profileActive = false;
+                        _returnStatus = "COULD NOT START CHARACTER CREATION: " + ex.Message;
+                        _waitingForMenu = true;
+                        _menuWaitTicks = 0;
+                    }
+                    HostConsole.WriteLine("[!] Character creator startup failed: " + ex);
+                }
+            }
+
+            if (shouldExit)
+            {
+                try
+                {
+                    MBGameManager.EndGame();
+                    lock (Sync)
+                    {
+                        _opening = false;
+                        _waitingForMenu = true;
+                        _menuWaitTicks = 0;
+                    }
+                    HostConsole.WriteLine("[*] Temporary character-creation campaign closed.");
+                }
+                catch (Exception ex)
+                {
+                    lock (Sync)
+                    {
+                        _opening = false;
+                        _waitingForMenu = false;
+                        _returnStatus = "CHARACTER SAVED, BUT RETURN TO MENU FAILED";
+                    }
+                    HostConsole.WriteLine("[!] Could not close temporary character-creation campaign: " + ex);
+                }
+            }
+
+            if (shouldReturn)
+            {
+                try
+                {
+                    ScreenManager.PushScreen(
+                        ViewCreatorManager.CreateScreenView<MultiplayerCampaignScreen>());
+                }
+                catch (Exception ex)
+                {
+                    HostConsole.WriteLine("[!] Could not reopen Multiplayer Campaign screen: " + ex.Message);
+                }
+            }
         }
 
-        private static MethodInfo FindCreateStateMethod(Type managerType)
+        public static void MarkProfileSaved(string status)
         {
-            MethodInfo[] methods = managerType.GetMethods(
-                BindingFlags.Instance |
-                BindingFlags.Public |
-                BindingFlags.NonPublic
-            );
-
-            for (int i = 0; i < methods.Length; i++)
+            lock (Sync)
             {
-                MethodInfo method = methods[i];
-                if (method == null ||
-                    method.Name != "CreateState" ||
-                    !method.IsGenericMethodDefinition)
-                {
-                    continue;
-                }
-
-                if (method.GetGenericArguments().Length != 1 ||
-                    method.GetParameters().Length != 0)
-                {
-                    continue;
-                }
-
-                return method;
+                _profileActive = false;
+                _exitPending = true;
+                _returnStatus = status ?? "CHARACTER SAVED";
             }
+        }
 
-            return null;
+        public static void MarkProfileSaveFailed(string status)
+        {
+            lock (Sync)
+            {
+                _profileActive = false;
+                _exitPending = true;
+                _returnStatus = status ?? "CHARACTER SAVE FAILED";
+            }
         }
     }
 
@@ -671,87 +676,138 @@ internal static class MpcNativeCharacterCreationFix
     {
         private static MethodBase TargetMethod()
         {
-            Type stateType =
-                MpcNativeCharacterCreationFix.FindCharacterCreationStateType();
-
-            if (stateType == null)
-                return null;
-
-            return AccessTools.Method(
-                stateType,
-                "FinalizeCharacterCreationState"
-            );
+            Type stateType = MpcNativeCharacterCreationFix.FindCharacterCreationStateType();
+            return stateType == null ? null : AccessTools.Method(stateType, "FinalizeCharacterCreationState");
         }
 
         private static void Postfix(object __instance)
         {
+            if (!MpcNativeCharacterCreationFix.IsProfileCreationActive)
+                return;
+
             try
             {
-                if (__instance == null)
-                    return;
+                Hero hero = Hero.MainHero;
+                CharacterObject playerCharacter = CharacterObject.PlayerCharacter;
+                if (hero == null || playerCharacter == null)
+                    throw new InvalidOperationException("The native creator did not produce a player Hero.");
 
-                Type stateType = __instance.GetType();
-                PropertyInfo managerProperty =
-                    stateType.GetProperty(
-                        "CharacterCreationManager",
-                        BindingFlags.Instance |
-                        BindingFlags.Public |
-                        BindingFlags.NonPublic
-                    );
+                object manager = ReadProperty(__instance, "CharacterCreationManager");
+                object content = ReadProperty(manager, "CharacterCreationContent");
 
-                object manager =
-                    managerProperty?.GetValue(
-                        __instance,
-                        null
-                    );
-
-                if (manager == null)
-                    return;
-
-                PropertyInfo contentProperty =
-                    manager.GetType().GetProperty(
-                        "CharacterCreationContent",
-                        BindingFlags.Instance |
-                        BindingFlags.Public |
-                        BindingFlags.NonPublic
-                    );
-
-                object content =
-                    contentProperty?.GetValue(
-                        manager,
-                        null
-                    );
-
-                if (content == null)
-                    return;
-
-                PropertyInfo nameProperty =
-                    content.GetType().GetProperty(
-                        "MainCharacterName",
-                        BindingFlags.Instance |
-                        BindingFlags.Public |
-                        BindingFlags.NonPublic
-                    );
-
-                string name =
-                    nameProperty?.GetValue(
-                        content,
-                        null
-                    ) as string;
-
+                string name = ReadProperty(content, "MainCharacterName") as string;
                 if (string.IsNullOrWhiteSpace(name))
-                    return;
+                    name = hero.Name == null ? "Player" : hero.Name.ToString();
+                name = name.Trim();
 
-                if (MpcCharacterSlots.SelectedSlot < 0)
-                    MpcCharacterSlots.Select(0);
+                int slot = MpcFinalCharacterSystemV2.Selected;
+                if (slot < 0 || slot > 2)
+                    slot = 0;
 
-                MpcCharacterSlots.SaveSelected(name);
+                string data = SerializeCharacterProfile(hero, playerCharacter, content, name);
+                MpcFinalCharacterSlotV2 saved = MpcFinalCharacterSystemV2.CreateSlot(slot, name, data);
+                if (saved == null)
+                    throw new IOException("The local character profile could not be written to disk.");
+
                 LocalPlayerState.SetDisplayName(name);
-                HostConsole.WriteLine("[*] Character saved to MPC slot: " + name);
+                MpcNativeCharacterCreationFix.MarkProfileSaved(
+                    "CHARACTER SAVED IN SLOT " + (slot + 1) + ": " + name);
+
+                HostConsole.WriteLine("[*] Full character profile saved locally. Slot=" +
+                    (slot + 1) + ", Id=" + saved.CharacterId);
             }
             catch (Exception ex)
             {
-                try { HostConsole.WriteLine("[!] Character save: " + ex.Message); } catch { }
+                MpcNativeCharacterCreationFix.MarkProfileSaveFailed(
+                    "CHARACTER SAVE FAILED: " + ex.Message);
+                HostConsole.WriteLine("[!] Full character profile save failed: " + ex);
+            }
+        }
+
+        private static object ReadProperty(object instance, string name)
+        {
+            if (instance == null) return null;
+            PropertyInfo property = instance.GetType().GetProperty(
+                name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return property == null ? null : property.GetValue(instance, null);
+        }
+
+        private static object ReadField(object instance, string name)
+        {
+            if (instance == null) return null;
+            FieldInfo field = instance.GetType().GetField(
+                name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return field == null ? null : field.GetValue(instance);
+        }
+
+        private static string SerializeCharacterProfile(
+            Hero hero,
+            CharacterObject playerCharacter,
+            object content,
+            string name)
+        {
+            if (Game.Current == null)
+                throw new InvalidOperationException("Game is not available while saving the profile.");
+
+            CultureObject culture = ReadProperty(content, "SelectedCulture") as CultureObject;
+            if (culture == null) culture = hero.Culture;
+
+            Banner banner = ReadProperty(content, "SelectedBanner") as Banner;
+            if (banner == null && hero.Clan != null) banner = hero.Clan.Banner;
+
+            int startingAge = hero.Age > 0f ? (int)Math.Round(hero.Age) : 20;
+            object ageValue = ReadField(content, "StartingAge");
+            if (ageValue is int) startingAge = (int)ageValue;
+
+            string characterCode = CharacterCode.CreateFrom(playerCharacter).CreateNewCodeString();
+            string bannerCode = banner == null ? "" : banner.BannerCode;
+            string battleEquipment = hero.BattleEquipment == null
+                ? "" : hero.BattleEquipment.CalculateEquipmentCode();
+            string civilianEquipment = hero.CivilianEquipment == null
+                ? "" : hero.CivilianEquipment.CalculateEquipmentCode();
+
+            using (MemoryStream memory = new MemoryStream())
+            using (BinaryWriter writer = new BinaryWriter(memory, Encoding.UTF8, true))
+            {
+                writer.Write(2);
+                writer.Write(name ?? "Player");
+                writer.Write(culture == null ? "" : culture.StringId);
+                writer.Write(startingAge);
+                writer.Write(hero.IsFemale);
+                writer.Write(characterCode ?? "");
+                writer.Write(bannerCode ?? "");
+                writer.Write(battleEquipment ?? "");
+                writer.Write(civilianEquipment ?? "");
+                writer.Write(hero.Level);
+
+                List<CharacterAttribute> attributes = new List<CharacterAttribute>();
+                foreach (CharacterAttribute attribute in Game.Current.ObjectManager.GetObjectTypeList<CharacterAttribute>())
+                    if (attribute != null) attributes.Add(attribute);
+
+                writer.Write(attributes.Count);
+                for (int i = 0; i < attributes.Count; i++)
+                {
+                    writer.Write(attributes[i].StringId ?? "");
+                    writer.Write(hero.GetAttributeValue(attributes[i]));
+                }
+
+                List<SkillObject> skills = new List<SkillObject>();
+                foreach (SkillObject skill in Game.Current.ObjectManager.GetObjectTypeList<SkillObject>())
+                    if (skill != null) skills.Add(skill);
+
+                writer.Write(skills.Count);
+                for (int i = 0; i < skills.Count; i++)
+                {
+                    SkillObject skill = skills[i];
+                    writer.Write(skill.StringId ?? "");
+                    writer.Write(hero.GetSkillValue(skill));
+                    writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.GetFocus(skill));
+                }
+
+                writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.UnspentFocusPoints);
+                writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.UnspentAttributePoints);
+                writer.Flush();
+                return "MPC_PROFILE_2:" + Convert.ToBase64String(memory.ToArray());
             }
         }
     }
