@@ -814,7 +814,7 @@ internal static class MpcNativeCharacterCreationFix
                 ? "" : hero.CivilianEquipment.CalculateEquipmentCode();
 
             using (MemoryStream memory = new MemoryStream())
-            using (BinaryWriter writer = new BinaryWriter(memory, Encoding.UTF8, true))
+            using (System.IO.BinaryWriter writer = new System.IO.BinaryWriter(memory, Encoding.UTF8, true))
             {
                 writer.Write(2);
                 writer.Write(name ?? "Player");
