@@ -2948,6 +2948,10 @@ internal static class PlayerReadyPacket
 
 internal static class SessionHandshake
 {
+internal static class SessionHandshake
+{
+    private const int MaximumCharacterProfileLength = 512 * 1024;
+
     public static byte[] BuildHello()
     {
         MultiplayerCampaignRebuildLayer.MpcSession
@@ -2960,102 +2964,77 @@ internal static class SessionHandshake
             MultiplayerCampaignRebuildLayer.MpcSession.Name;
 
         if (string.IsNullOrWhiteSpace(playerId))
-        {
-            playerId =
-                LocalPlayerState.GetNetworkId();
-        }
+            playerId = LocalPlayerState.GetNetworkId();
 
         if (string.IsNullOrWhiteSpace(playerName))
-        {
-            playerName =
-                LocalPlayerState.GetDisplayName();
-        }
+            playerName = LocalPlayerState.GetDisplayName();
 
-        return
-            NetworkProtocol.CreatePayload(
-                writer =>
-                {
-                    writer.Write(
-                        NetworkProtocol.Version
-                    );
-
-                    writer.Write(playerId);
-
-                    writer.Write(playerName);
-                }
+        string characterProfile = MpcFinalCharacterSystemV2.GetSelectedCharacterData();
+        if (string.IsNullOrWhiteSpace(characterProfile))
+            throw new InvalidOperationException(
+                "No character profile is selected. Create and select a character before joining."
             );
+
+        if (characterProfile.Length > MaximumCharacterProfileLength)
+            throw new InvalidOperationException("The selected character profile is too large.");
+
+        return NetworkProtocol.CreatePayload(
+            writer =>
+            {
+                writer.Write(NetworkProtocol.Version);
+                writer.Write(playerId ?? "");
+                writer.Write(playerName ?? "Player");
+                writer.Write(characterProfile);
+            }
+        );
     }
 
+    // Kept for the original unpatched connection handler.
     public static bool ReadHello(
         byte[] payload,
         out string playerId,
         out string playerName)
     {
+        string ignoredProfile;
+        return ReadHello(payload, out playerId, out playerName, out ignoredProfile);
+    }
+
+    public static bool ReadHello(
+        byte[] payload,
+        out string playerId,
+        out string playerName,
+        out string characterProfile)
+    {
         playerId = null;
         playerName = "Player";
+        characterProfile = null;
 
-        if (
-            payload == null ||
-            payload.Length == 0 ||
-            payload.Length > 1024)
-        {
+        if (payload == null || payload.Length == 0 ||
+            payload.Length > MaximumCharacterProfileLength + 2048)
             return false;
-        }
 
         try
         {
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                BinaryReader reader =
-                    new BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
+            using (MemoryStream stream = new MemoryStream(payload))
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
             {
-                byte version =
-                    reader.ReadByte();
+                byte version = reader.ReadByte();
+                string requestedId = reader.ReadString();
+                string requestedName = reader.ReadString();
+                string requestedProfile = reader.ReadString();
 
-                string requestedId =
-                    reader.ReadString();
-
-                string requestedName =
-                    reader.ReadString();
-
-                if (
-                    version !=
-                    NetworkProtocol.Version)
-                {
+                if (version != NetworkProtocol.Version ||
+                    !NetworkStateValidator.IsValidPlayerId(requestedId) ||
+                    string.IsNullOrWhiteSpace(requestedProfile) ||
+                    requestedProfile.Length > MaximumCharacterProfileLength ||
+                    !(requestedProfile.StartsWith("MPC_PROFILE_2:", StringComparison.Ordinal) ||
+                      requestedProfile.StartsWith("MPC_PROFILE_3:", StringComparison.Ordinal)) ||
+                    stream.Position != stream.Length)
                     return false;
-                }
 
-                if (!NetworkStateValidator.IsValidPlayerId(requestedId))
-                {
-                    return false;
-                }
-
-                if (
-                    string.IsNullOrWhiteSpace(
-                        requestedName))
-                {
-                    requestedName =
-                        "Player";
-                }
-
-                /*
-                 * The server owns actual player IDs.
-                 */
-
-                playerId =
-                    requestedId;
-
-                playerName =
-                    NetworkUtilities.SafeName(
-                        requestedName
-                    );
-
+                playerId = requestedId;
+                playerName = NetworkUtilities.SafeName(requestedName);
+                characterProfile = requestedProfile;
                 return true;
             }
         }
@@ -8162,7 +8141,7 @@ namespace MultiplayerCampaign
 
     internal static class NetworkProtocol
     {
-        public const byte Version = 1;
+        public const byte Version = 2;
 
         public const int MaxPacketSize =
             4 * 1024 * 1024;
@@ -9387,6 +9366,7 @@ namespace MultiplayerCampaignRebuildLayer
             public HostClientConnection Connection;
             public string ClientId;
             public string DisplayName;
+            public string CharacterProfile;
         }
 
         private sealed class PendingMove
@@ -9416,7 +9396,8 @@ namespace MultiplayerCampaignRebuildLayer
         public static void EnqueueJoin(
             HostClientConnection connection,
             string clientId,
-            string displayName)
+            string displayName,
+            string characterProfile = null)
         {
             if (connection == null || string.IsNullOrWhiteSpace(clientId))
                 return;
@@ -9425,7 +9406,8 @@ namespace MultiplayerCampaignRebuildLayer
             {
                 Connection = connection,
                 ClientId = clientId,
-                DisplayName = NetworkUtilities.SafeName(displayName)
+                DisplayName = NetworkUtilities.SafeName(displayName),
+                CharacterProfile = characterProfile
             });
         }
 
@@ -9740,6 +9722,7 @@ namespace MultiplayerCampaignRebuildLayer
                 if (!MpcHostPlayerEntityFactory.TryCreateOrRestore(
                     request.ClientId,
                     request.DisplayName,
+                    request.CharacterProfile,
                     out record,
                     out error))
                 {
@@ -10486,13 +10469,15 @@ internal static class MpcHandshakeProtocolFix
 
                 string playerId;
                 string playerName;
+                string characterProfile;
 
                 if (!SessionHandshake.ReadHello(
                     payload,
                     out playerId,
-                    out playerName))
+                    out playerName,
+                    out characterProfile))
                 {
-                    __instance.SendError("Invalid handshake packet.");
+                    __instance.SendError("Invalid handshake or missing character profile.");
                     return false;
                 }
 
@@ -10506,18 +10491,13 @@ internal static class MpcHandshakeProtocolFix
                             BindingFlags.NonPublic
                         );
 
-                    MethodInfo playerIdSetter =
-                        playerIdProperty?.GetSetMethod(true);
-
+                    MethodInfo playerIdSetter = playerIdProperty?.GetSetMethod(true);
                     if (playerIdSetter == null)
                         throw new MissingMethodException(
                             "HostClientConnection.PlayerId setter was not found."
                         );
 
-                    playerIdSetter.Invoke(
-                        __instance,
-                        new object[] { playerId }
-                    );
+                    playerIdSetter.Invoke(__instance, new object[] { playerId });
                 }
                 catch (Exception ex)
                 {
@@ -10533,7 +10513,8 @@ internal static class MpcHandshakeProtocolFix
                 MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.EnqueueJoin(
                     __instance,
                     playerId,
-                    __instance.PlayerName
+                    __instance.PlayerName,
+                    characterProfile
                 );
 
                 return false;
