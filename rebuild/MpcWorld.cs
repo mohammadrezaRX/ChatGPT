@@ -1624,19 +1624,22 @@ internal static class WorldTransferHostService
         HostClientConnection client,
         byte[] world)
     {
-        if (client == null || !client.IsConnected)
-            return;
+        if (client == null)
+            throw new ArgumentNullException("client");
+
+        if (!client.IsConnected)
+            throw new IOException("The guest disconnected before campaign transfer started.");
 
         if (world == null || world.Length == 0)
         {
             client.SendError("The host campaign save is empty.");
-            return;
+            throw new InvalidDataException("The host campaign save is empty.");
         }
 
         if (!WorldTransferValidator.IsValidLength(world.LongLength))
         {
             client.SendError("The host campaign save exceeds the LAN transfer limit.");
-            return;
+            throw new InvalidDataException("The host campaign save exceeds the LAN transfer limit.");
         }
 
         if (!client.TrySend(
@@ -1662,14 +1665,14 @@ internal static class WorldTransferHostService
             await Task.Yield();
         }
 
-        if (client.IsConnected && offset == world.Length)
-        {
-            if (!client.TrySend(
-                new NetworkMessageData(
-                    NetworkPacketType.WorldComplete,
-                    WorldTransferPacketBuilder.BuildComplete())))
-                throw new IOException("Could not send the campaign-transfer completion packet.");
-        }
+        if (!client.IsConnected || offset != world.Length)
+            throw new IOException("The guest disconnected before the complete campaign save was sent.");
+
+        if (!client.TrySend(
+            new NetworkMessageData(
+                NetworkPacketType.WorldComplete,
+                WorldTransferPacketBuilder.BuildComplete())))
+            throw new IOException("Could not send the campaign-transfer completion packet.");
     }
 
     public static async Task Send(
