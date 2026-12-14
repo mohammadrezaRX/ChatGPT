@@ -9427,7 +9427,10 @@ namespace MultiplayerCampaign
 
         public void Update()
         {
-            while (true)
+            // Keep the game-thread work bounded per frame. The receive loop
+            // pauses at the queue capacity and resumes as these slots release.
+            int processed = 0;
+            while (processed < IncomingQueueCapacity)
             {
                 NetworkMessage message;
                 lock (_incomingSync)
@@ -9436,6 +9439,7 @@ namespace MultiplayerCampaign
                         break;
                 }
 
+                processed++;
                 try
                 {
                     if (message != null)
