@@ -11466,6 +11466,7 @@ internal static class MpcNetworkReconnectController
                 SetField(client, "_worldReady", false);
                 SetField(client, "_worldLoaded", false);
                 SetPropertyBackingField(client, "IsConnected", false);
+                try { client.ResetForNewConnection(); } catch { }
             }
 
             try { HandshakeState.Reset(); } catch { }
@@ -11474,6 +11475,9 @@ internal static class MpcNetworkReconnectController
             try { MultiplayerSessionId.Reset(); } catch { }
             try { WorldTransferService.Reset(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
+            try { MultiplayerWorldSyncState.Reset(); } catch { }
+            try { WorldSynchronizationController.Reset(); } catch { }
+            try { WorldPartySynchronizer.Clear(); } catch { }
             try { MpcClientPartyRosterMirror.Clear(); } catch { }
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
             try { MpcClientMapMotion.Clear(); } catch { }
@@ -11626,6 +11630,9 @@ internal static class MpcNetworkReconnectController
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Connecting); } catch { }
             try { WorldTransferService.Reset(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
+            try { MultiplayerWorldSyncState.Reset(); } catch { }
+            try { WorldSynchronizationController.Reset(); } catch { }
+            try { WorldPartySynchronizer.Clear(); } catch { }
             try { MpcClientPartyRosterMirror.Clear(); } catch { }
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
             try { MpcClientMapMotion.Clear(); } catch { }
