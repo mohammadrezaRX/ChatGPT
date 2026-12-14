@@ -371,6 +371,8 @@ public static class MultiplayerWorldTransfer
     private static bool _complete;
 
     private static byte[] _worldData;
+    private static DateTime _lastPacketUtc;
+    private const double ReceiveIdleTimeoutSeconds = 45.0;
 
     public static bool IsReceiving
     {
@@ -401,79 +403,55 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void HandleWorldBegin(
-        byte[] payload)
+    public static void HandleWorldBegin(byte[] payload)
     {
-        if (
-            payload == null ||
-            payload.Length == 0)
-        {
-            return;
-        }
-
         try
         {
+            if (payload == null || payload.Length == 0)
+                throw new InvalidDataException("World-begin packet is empty.");
+
             long length;
-
-            using (
-                MemoryStream stream =
-                    new MemoryStream(
-                        payload))
-            using (
-                System.IO.BinaryReader reader =
-                    new System.IO.BinaryReader(
-                        stream,
-                        Encoding.UTF8,
-                        true))
+            string sessionId;
+            using (MemoryStream stream = new MemoryStream(payload))
+            using (System.IO.BinaryReader reader = new System.IO.BinaryReader(stream, Encoding.UTF8, true))
             {
-                length =
-                    reader.ReadInt64();
+                length = reader.ReadInt64();
+                sessionId = reader.ReadString();
+                if (stream.Position != stream.Length)
+                    throw new InvalidDataException("World-begin packet contains trailing data.");
             }
 
-            if (
-                length <= 0 ||
-                length >
-                NetworkProtocol.MaxPacketSize *
-                128L)
-            {
-                HostConsole.WriteLine(
-                    "[!] Invalid world size."
-                );
+            if (length <= 0 || length > NetworkProtocol.MaxPacketSize * 128L)
+                throw new InvalidDataException("Invalid world size.");
 
-                return;
-            }
+            string activeSessionId = MultiplayerSessionId.Get();
+            if (string.IsNullOrWhiteSpace(activeSessionId) ||
+                !string.Equals(sessionId, activeSessionId, StringComparison.Ordinal))
+                throw new InvalidDataException("World-begin packet belongs to a different session.");
 
             lock (Sync)
             {
-                _receiveStream =
-                    new MemoryStream();
+                if (_receiving)
+                    throw new InvalidOperationException("A world transfer is already active.");
 
-                _expectedLength =
-                    length;
-
-                _receivedLength =
-                    0;
-
-                _receiving =
-                    true;
-
-                _complete =
-                    false;
-
-                _worldData =
-                    null;
+                _receiveStream = new MemoryStream();
+                _expectedLength = length;
+                _receivedLength = 0;
+                _receiving = true;
+                _complete = false;
+                _worldData = null;
+                _lastPacketUtc = DateTime.UtcNow;
             }
 
-            HostConsole.WriteLine(
-                "[*] Receiving campaign world..."
-            );
+            MultiplayerConnectionStatus.Set(MultiplayerConnectionState.SynchronizingWorld);
+            HostConsole.WriteLine("[*] Receiving campaign world...");
         }
         catch (Exception ex)
         {
-            HostConsole.WriteLine(
-                "[!] World begin error: " +
-                ex.Message
-            );
+            HostConsole.WriteLine("[!] World begin error: " + ex.Message);
+            Clear();
+            MpcClientCampaignTransfer.AbortTransfer(
+                "The host sent an invalid campaign-transfer header: " + ex.Message);
         }
     }
 
@@ -484,56 +462,49 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void HandleWorldChunk(
-        byte[] payload)
+    public static void HandleWorldChunk(byte[] payload)
     {
-        if (
-            payload == null ||
-            payload.Length == 0)
-        {
-            return;
-        }
-
+        bool invalid = false;
         lock (Sync)
         {
-            if (
-                !_receiving ||
-                _receiveStream == null)
-            {
+            if (!_receiving || _receiveStream == null)
                 return;
+
+            if (payload == null || payload.Length == 0)
+            {
+                invalid = true;
+            }
+            else
+            {
+                long nextLength = _receivedLength + payload.Length;
+                if (nextLength > _expectedLength)
+                    invalid = true;
+                else
+                {
+                    _receiveStream.Write(payload, 0, payload.Length);
+                    _receivedLength = nextLength;
+                    _lastPacketUtc = DateTime.UtcNow;
+                }
             }
 
-            long nextLength =
-                _receivedLength +
-                payload.Length;
-
-            if (
-                nextLength >
-                _expectedLength)
+            if (invalid)
             {
-                _receiving =
-                    false;
-
-                _receiveStream.Dispose();
-
-                _receiveStream =
-                    null;
-
-                HostConsole.WriteLine(
-                    "[!] World transfer overflow."
-                );
-
-                return;
+                try { _receiveStream?.Dispose(); } catch { }
+                _receiveStream = null;
+                _receiving = false;
+                _complete = false;
+                _worldData = null;
+                _expectedLength = 0;
+                _receivedLength = 0;
+                _lastPacketUtc = DateTime.MinValue;
             }
+        }
 
-            _receiveStream.Write(
-                payload,
-                0,
-                payload.Length
-            );
-
-            _receivedLength =
-                nextLength;
+        if (invalid)
+        {
+            HostConsole.WriteLine("[!] World transfer chunk was invalid or exceeded the announced size.");
+            MpcClientCampaignTransfer.AbortTransfer(
+                "The campaign transfer contained an invalid or oversized data chunk.");
         }
     }
 
@@ -544,56 +515,79 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void HandleWorldComplete(
-        byte[] payload)
+    public static void HandleWorldComplete(byte[] payload)
     {
-        lock (Sync)
+        try
         {
-            if (
-                !_receiving ||
-                _receiveStream == null)
+            if (payload == null || payload.Length == 0)
+                throw new InvalidDataException("World-complete packet is empty.");
+
+            string sessionId;
+            long completedUtcTicks;
+            using (MemoryStream stream = new MemoryStream(payload))
+            using (System.IO.BinaryReader reader = new System.IO.BinaryReader(stream, Encoding.UTF8, true))
             {
-                return;
+                sessionId = reader.ReadString();
+                completedUtcTicks = reader.ReadInt64();
+                if (stream.Position != stream.Length)
+                    throw new InvalidDataException("World-complete packet contains trailing data.");
             }
 
-            if (
-                _receivedLength !=
-                _expectedLength)
-            {
-                HostConsole.WriteLine(
-                    "[!] World transfer incomplete."
-                );
+            if (completedUtcTicks <= 0)
+                throw new InvalidDataException("World-complete timestamp is invalid.");
 
-                _receiveStream.Dispose();
-
-                _receiveStream =
-                    null;
-
-                _receiving =
-                    false;
-
-                return;
-            }
-
-            _worldData =
-                _receiveStream
-                    .ToArray();
-
-            _receiveStream.Dispose();
-
-            _receiveStream =
-                null;
-
-            _receiving =
-                false;
-
-            _complete =
-                true;
+            string activeSessionId = MultiplayerSessionId.Get();
+            if (string.IsNullOrWhiteSpace(activeSessionId) ||
+                !string.Equals(sessionId, activeSessionId, StringComparison.Ordinal))
+                throw new InvalidDataException("World-complete packet belongs to a different session.");
+        }
+        catch (Exception ex)
+        {
+            HostConsole.WriteLine("[!] World-complete validation failed: " + ex.Message);
+            Clear();
+            MpcClientCampaignTransfer.AbortTransfer(
+                "The host sent an invalid campaign-transfer completion packet: " + ex.Message);
+            return;
         }
 
-        HostConsole.WriteLine(
-            "[*] Campaign world received."
-        );
+        bool incomplete = false;
+        lock (Sync)
+        {
+            if (!_receiving || _receiveStream == null)
+                incomplete = true;
+            else if (_receivedLength != _expectedLength)
+            {
+                incomplete = true;
+                try { _receiveStream.Dispose(); } catch { }
+                _receiveStream = null;
+                _receiving = false;
+                _complete = false;
+                _worldData = null;
+                _expectedLength = 0;
+                _receivedLength = 0;
+                _lastPacketUtc = DateTime.MinValue;
+            }
+            else
+            {
+                _worldData = _receiveStream.ToArray();
+                _receiveStream.Dispose();
+                _receiveStream = null;
+                _receiving = false;
+                _complete = true;
+                _lastPacketUtc = DateTime.UtcNow;
+            }
+        }
+
+        if (incomplete)
+        {
+            HostConsole.WriteLine("[!] World transfer completed before all campaign data arrived.");
+            Clear();
+            MpcClientCampaignTransfer.AbortTransfer(
+                "The campaign transfer ended before all save data was received.");
+            return;
+        }
+
+        HostConsole.WriteLine("[*] Campaign world received.");
     }
 
 
@@ -606,47 +600,55 @@ public static class MultiplayerWorldTransfer
     public static void FinishClientLoad()
     {
         byte[] world;
+        lock (Sync)
+        {
+            if (!_complete || _worldData == null)
+                return;
+            world = _worldData;
+        }
+
+        string heroId = MultiplayerCampaignRebuildLayer.MpcSession.HostHeroId;
+        string clanId = MultiplayerCampaignRebuildLayer.MpcSession.HostClanId;
+        string partyId = MultiplayerCampaignRebuildLayer.MpcSession.HostPartyId;
+
+        if (!MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.BeginLoad(
+                world, heroId, clanId, partyId))
+        {
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
+                "The received host campaign could not be prepared for loading.");
+            return;
+        }
 
         lock (Sync)
         {
-            if (
-                !_complete ||
-                _worldData == null)
+            if (ReferenceEquals(_worldData, world))
             {
-                return;
+                _worldData = null;
+                _complete = false;
+                _expectedLength = 0;
+                _receivedLength = 0;
+                _lastPacketUtc = DateTime.MinValue;
             }
-
-            world =
-                _worldData;
-
-            _worldData =
-                null;
-
-            _complete =
-                false;
         }
+    }
 
-        /*
-         * This is called by the Campaign/game thread after the
-         * complete byte stream has been assembled.
-         */
-        string heroId =
-            MultiplayerCampaignRebuildLayer.MpcSession.HostHeroId;
-        string clanId =
-            MultiplayerCampaignRebuildLayer.MpcSession.HostClanId;
-        string partyId =
-            MultiplayerCampaignRebuildLayer.MpcSession.HostPartyId;
-
-        if (!MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.BeginLoad(
-                world,
-                heroId,
-                clanId,
-                partyId))
+    public static void TickTimeout()
+    {
+        bool timedOut;
+        lock (Sync)
         {
-            HostConsole.WriteLine(
-                "[!] The received host campaign could not be loaded."
-            );
+            timedOut = _receiving &&
+                _lastPacketUtc != DateTime.MinValue &&
+                (DateTime.UtcNow - _lastPacketUtc).TotalSeconds > ReceiveIdleTimeoutSeconds;
         }
+
+        if (!timedOut)
+            return;
+
+        Clear();
+        HostConsole.WriteLine("[!] Campaign transfer timed out while waiting for data.");
+        MpcClientCampaignTransfer.AbortTransfer(
+            "The host stopped sending campaign data before the transfer completed.");
     }
 
 
@@ -696,6 +698,8 @@ public static class MultiplayerWorldTransfer
 
             _complete =
                 false;
+
+            _lastPacketUtc = DateTime.MinValue;
         }
     }
 }
@@ -2220,9 +2224,10 @@ internal static class MpcWorldTransferBridge
     {
         private static void Postfix()
         {
+            // Complete means bytes arrived, not that the campaign is loaded.
             MultiplayerConnectionStatus.Set(
                 MultiplayerConnectionState
-                    .Ready
+                    .SynchronizingWorld
             );
         }
     }
@@ -2552,6 +2557,7 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _clanId;
         private static string _partyId;
         private static string _lastError;
+        private static string _pendingCleanupSaveName;
 
         private static string BuildSavePath(string saveName)
         {
@@ -2661,6 +2667,9 @@ namespace MultiplayerCampaignRebuildLayer
         {
             lock (Sync)
             {
+                if (!string.IsNullOrWhiteSpace(_clientSaveName))
+                    _pendingCleanupSaveName = _clientSaveName;
+
                 _phase = LoadPhase.Idle;
                 _heroId = "";
                 _clanId = "";
@@ -2675,9 +2684,24 @@ namespace MultiplayerCampaignRebuildLayer
 
         public static void Tick(float dt)
         {
+            string cleanupSaveName = null;
             LoadPhase phase;
             lock (Sync)
+            {
                 phase = _phase;
+                if (phase == LoadPhase.Idle)
+                    cleanupSaveName = _pendingCleanupSaveName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(cleanupSaveName) && IsAtMainMenu())
+            {
+                CleanupTemporarySave(cleanupSaveName);
+                lock (Sync)
+                {
+                    if (string.Equals(_pendingCleanupSaveName, cleanupSaveName, StringComparison.Ordinal))
+                        _pendingCleanupSaveName = null;
+                }
+            }
 
             if (phase == LoadPhase.Idle)
                 return;
@@ -2906,22 +2930,34 @@ namespace MultiplayerCampaignRebuildLayer
             }
         }
 
+        public static void AbortTransfer(string message)
+        {
+            Fail(message);
+        }
+
         private static void Fail(string message)
         {
             lock (Sync)
             {
+                if (!string.IsNullOrWhiteSpace(_clientSaveName))
+                    _pendingCleanupSaveName = _clientSaveName;
+
                 _phase = LoadPhase.Idle;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
+                _lastError = message;
                 _clientSaveName = null;
+                _menuStableSeconds = 0f;
             }
 
-            // Do not remove the slot here: the game may already be loading
-            // from it and could retain it as the active save target.
+            // Keep the temporary save until Bannerlord has fully returned
+            // to the main menu; it may still be the active loading slot.
             HostConsole.WriteLine("[!] " + message);
-            CampaignMessageFeed.Show(message);
+            try { CampaignMessageFeed.Show(message); } catch { }
 
+            MultiplayerWorldTransfer.Clear();
+            MpcNetworkReconnectController.RequestClientCampaignExit();
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
 
             try
