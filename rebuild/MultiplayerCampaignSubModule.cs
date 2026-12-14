@@ -111,6 +111,10 @@ namespace MultiplayerCampaign
              * being closed. This loader therefore advances from the
              * module tick, including while Bannerlord is at the menu.
              */
+            // The transfer receiver has its own idle timeout, independent
+            // of the later campaign-load timeout.
+            MultiplayerWorldTransfer.TickTimeout();
+
             MultiplayerCampaignRebuildLayer
                 .MpcClientCampaignTransfer
                 .Tick(dt);
