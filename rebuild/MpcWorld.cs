@@ -474,7 +474,7 @@ public static class MultiplayerWorldTransfer
         {
             HostConsole.WriteLine("[!] World begin error: " + ex.Message);
             Clear();
-            MpcClientCampaignTransfer.AbortTransfer(
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The host sent an invalid campaign-transfer header: " + ex.Message);
         }
     }
@@ -527,7 +527,7 @@ public static class MultiplayerWorldTransfer
         if (invalid)
         {
             HostConsole.WriteLine("[!] World transfer chunk was invalid or exceeded the announced size.");
-            MpcClientCampaignTransfer.AbortTransfer(
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The campaign transfer contained an invalid or oversized data chunk.");
         }
     }
@@ -569,7 +569,7 @@ public static class MultiplayerWorldTransfer
         {
             HostConsole.WriteLine("[!] World-complete validation failed: " + ex.Message);
             Clear();
-            MpcClientCampaignTransfer.AbortTransfer(
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The host sent an invalid campaign-transfer completion packet: " + ex.Message);
             return;
         }
@@ -606,7 +606,7 @@ public static class MultiplayerWorldTransfer
         {
             HostConsole.WriteLine("[!] World transfer completed before all campaign data arrived.");
             Clear();
-            MpcClientCampaignTransfer.AbortTransfer(
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The campaign transfer ended before all save data was received.");
             return;
         }
@@ -678,13 +678,13 @@ public static class MultiplayerWorldTransfer
         if (beginTimedOut)
         {
             HostConsole.WriteLine("[!] Host did not begin sending the campaign save in time.");
-            MpcClientCampaignTransfer.AbortTransfer(
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The host did not start the campaign transfer before the timeout.");
         }
         else
         {
             HostConsole.WriteLine("[!] Campaign transfer timed out while waiting for data.");
-            MpcClientCampaignTransfer.AbortTransfer(
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The host stopped sending campaign data before the transfer completed.");
         }
     }
