@@ -371,6 +371,7 @@ public static class MultiplayerWorldTransfer
     private static bool _complete;
 
     private static byte[] _worldData;
+    private static int _worldDataLength;
     private static DateTime _lastPacketUtc;
     private static DateTime _awaitingBeginUtc;
     private static bool _awaitingBegin;
@@ -456,12 +457,13 @@ public static class MultiplayerWorldTransfer
                 if (_receiving)
                     throw new InvalidOperationException("A world transfer is already active.");
 
-                _receiveStream = new MemoryStream();
+                _receiveStream = new MemoryStream((int)length);
                 _expectedLength = length;
                 _receivedLength = 0;
                 _receiving = true;
                 _complete = false;
                 _worldData = null;
+                _worldDataLength = 0;
                 _awaitingBegin = false;
                 _awaitingBeginUtc = DateTime.MinValue;
                 _lastPacketUtc = DateTime.UtcNow;
@@ -518,6 +520,7 @@ public static class MultiplayerWorldTransfer
                 _receiving = false;
                 _complete = false;
                 _worldData = null;
+                _worldDataLength = 0;
                 _expectedLength = 0;
                 _receivedLength = 0;
                 _lastPacketUtc = DateTime.MinValue;
@@ -587,13 +590,15 @@ public static class MultiplayerWorldTransfer
                 _receiving = false;
                 _complete = false;
                 _worldData = null;
+                _worldDataLength = 0;
                 _expectedLength = 0;
                 _receivedLength = 0;
                 _lastPacketUtc = DateTime.MinValue;
             }
             else
             {
-                _worldData = _receiveStream.ToArray();
+                _worldData = _receiveStream.GetBuffer();
+                _worldDataLength = (int)_receivedLength;
                 _receiveStream.Dispose();
                 _receiveStream = null;
                 _receiving = false;
@@ -624,11 +629,13 @@ public static class MultiplayerWorldTransfer
     public static void FinishClientLoad()
     {
         byte[] world;
+        int worldLength;
         lock (Sync)
         {
-            if (!_complete || _worldData == null)
+            if (!_complete || _worldData == null || _worldDataLength <= 0)
                 return;
             world = _worldData;
+            worldLength = _worldDataLength;
         }
 
         string heroId = MultiplayerCampaignRebuildLayer.MpcSession.HostHeroId;
@@ -636,7 +643,7 @@ public static class MultiplayerWorldTransfer
         string partyId = MultiplayerCampaignRebuildLayer.MpcSession.HostPartyId;
 
         if (!MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.BeginLoad(
-                world, heroId, clanId, partyId))
+                world, worldLength, heroId, clanId, partyId))
         {
             MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(
                 "The received host campaign could not be prepared for loading.");
@@ -648,6 +655,7 @@ public static class MultiplayerWorldTransfer
             if (ReferenceEquals(_worldData, world))
             {
                 _worldData = null;
+                _worldDataLength = 0;
                 _complete = false;
                 _expectedLength = 0;
                 _receivedLength = 0;
@@ -699,7 +707,9 @@ public static class MultiplayerWorldTransfer
                 return null;
             }
 
-            return (byte[])_worldData.Clone();
+            byte[] copy = new byte[_worldDataLength];
+            Buffer.BlockCopy(_worldData, 0, copy, 0, _worldDataLength);
+            return copy;
         }
     }
 
@@ -724,6 +734,8 @@ public static class MultiplayerWorldTransfer
 
             _worldData =
                 null;
+
+            _worldDataLength = 0;
 
             _expectedLength =
                 0;
@@ -2642,11 +2654,13 @@ namespace MultiplayerCampaignRebuildLayer
 
         public static bool BeginLoad(
             byte[] saveBytes,
+            int saveLength,
             string heroId,
             string clanId,
             string partyId)
         {
-            if (saveBytes == null || saveBytes.Length == 0 ||
+            if (saveBytes == null || saveLength <= 0 ||
+                saveLength > saveBytes.Length ||
                 string.IsNullOrWhiteSpace(heroId) ||
                 string.IsNullOrWhiteSpace(clanId) ||
                 string.IsNullOrWhiteSpace(partyId))
@@ -2673,7 +2687,15 @@ namespace MultiplayerCampaignRebuildLayer
                         throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                     Directory.CreateDirectory(directory);
-                    File.WriteAllBytes(clientSavePath, saveBytes);
+                    using (FileStream output = new FileStream(
+                        clientSavePath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.Read))
+                    {
+                        output.Write(saveBytes, 0, saveLength);
+                        output.Flush();
+                    }
 
                     if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
                         throw new InvalidOperationException("Bannerlord did not register the received campaign save.");
