@@ -2629,7 +2629,7 @@ namespace MultiplayerCampaignRebuildLayer
             try
             {
                 string savePath = BuildSavePath(saveName);
-                if (File.Exists(savePath) && !deletedByGame)
+                if (File.Exists(savePath))
                     File.Delete(savePath);
 
                 return !File.Exists(savePath);
@@ -2660,7 +2660,10 @@ namespace MultiplayerCampaignRebuildLayer
             lock (Sync)
             {
                 if (_phase != LoadPhase.Idle)
+                {
+                    CleanupTemporarySave(clientSaveName);
                     return false;
+                }
 
                 try
                 {
