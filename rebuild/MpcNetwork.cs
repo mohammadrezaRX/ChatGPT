@@ -9585,6 +9585,8 @@ namespace MultiplayerCampaign
             MultiplayerConnectionStatus
                 .Set(MultiplayerConnectionState.SynchronizingWorld);
 
+            MultiplayerWorldTransfer.ArmForIncomingTransfer();
+
             _vm?.SetStatus(
                 "JOINED HOST - RECEIVING CAMPAIGN"
             );
@@ -9635,6 +9637,14 @@ namespace MultiplayerCampaign
             _vm?.SetStatus(
                 text
             );
+
+            if (MultiplayerWorldTransfer.IsReceiving ||
+                MultiplayerWorldTransfer.IsComplete ||
+                MultiplayerWorldTransfer.AwaitingTransferStart ||
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsActive)
+            {
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(text);
+            }
         }
 
         private void HandlePlayerSnapshot(
