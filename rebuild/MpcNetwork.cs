@@ -316,7 +316,7 @@ internal sealed class HostClientConnection
         int idleTimeoutSeconds =
             string.IsNullOrWhiteSpace(PlayerId)
                 ? 15
-                : (Ready ? 30 : 180);
+                : (Ready ? 30 : 360);
 
         using (CancellationTokenSource idleTimeout =
             CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -9340,7 +9340,7 @@ namespace MultiplayerCampaign
             int idleTimeoutSeconds =
                 !HandshakeState.WelcomeReceived
                     ? 20
-                    : (_worldLoaded ? 30 : 180);
+                    : (_worldLoaded ? 90 : 180);
 
             using (CancellationTokenSource idleTimeout =
                 CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -11629,6 +11629,7 @@ internal static class MpcNetworkReconnectController
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
             try { MpcClientMapMotion.Clear(); } catch { }
             try { MpcClientParty.Clear(); } catch { }
+            try { WorldRevisionState.Clear(); } catch { }
             try
             {
                 MultiplayerCampaignRebuildLayer.MpcSession.SetRemoteEntities("", "", "");
