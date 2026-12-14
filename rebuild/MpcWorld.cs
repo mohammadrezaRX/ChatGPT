@@ -2361,9 +2361,23 @@ namespace MultiplayerCampaignRebuildLayer
     {
         private static string GetSaveRoot()
         {
+            // Use Bannerlord's own resolved save root first. This respects
+            // redirected Documents folders and the active platform save driver.
+            try
+            {
+                string gameSaveRoot = FilePaths.SavePath.Path;
+                if (!string.IsNullOrWhiteSpace(gameSaveRoot))
+                    return gameSaveRoot;
+            }
+            catch
+            {
+            }
+
+            // Fallback for environments where the game's path provider is not
+            // initialized yet (for example during an early module callback).
             string personal = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
             if (string.IsNullOrWhiteSpace(personal))
-                throw new InvalidOperationException("The Windows Documents folder could not be resolved.");
+                throw new InvalidOperationException("Neither Bannerlord's save path nor the Windows Documents folder could be resolved.");
 
             return Path.Combine(
                 personal,
