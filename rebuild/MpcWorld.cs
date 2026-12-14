@@ -2609,10 +2609,10 @@ namespace MultiplayerCampaignRebuildLayer
             );
         }
 
-        private static void CleanupTemporarySave(string saveName)
+        private static bool CleanupTemporarySave(string saveName)
         {
             if (string.IsNullOrWhiteSpace(saveName))
-                return;
+                return true;
 
             bool deletedByGame = false;
             try
@@ -2623,17 +2623,17 @@ namespace MultiplayerCampaignRebuildLayer
             {
             }
 
-            if (!deletedByGame)
+            try
             {
-                try
-                {
-                    string savePath = BuildSavePath(saveName);
-                    if (File.Exists(savePath))
-                        File.Delete(savePath);
-                }
-                catch
-                {
-                }
+                string savePath = BuildSavePath(saveName);
+                if (File.Exists(savePath) && !deletedByGame)
+                    File.Delete(savePath);
+
+                return !File.Exists(savePath);
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -2739,9 +2739,9 @@ namespace MultiplayerCampaignRebuildLayer
                     cleanupSaveName = _pendingCleanupSaveName;
             }
 
-            if (!string.IsNullOrWhiteSpace(cleanupSaveName) && IsAtMainMenu())
+            if (!string.IsNullOrWhiteSpace(cleanupSaveName) && IsAtMainMenu() &&
+                CleanupTemporarySave(cleanupSaveName))
             {
-                CleanupTemporarySave(cleanupSaveName);
                 lock (Sync)
                 {
                     if (string.Equals(_pendingCleanupSaveName, cleanupSaveName, StringComparison.Ordinal))
