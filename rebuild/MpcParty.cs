@@ -715,6 +715,12 @@ namespace MultiplayerCampaignRebuildLayer
                     ApplyHumanControl(savedParty);
                     return true;
                 }
+
+                // Do not silently create a second guest identity when the saved
+                // registry points to broken entities. That would leave duplicate
+                // Heroes/Clans/Parties in the authoritative campaign.
+                error = "The saved guest Hero/Clan/Party record is no longer valid. Refusing to create duplicate campaign entities.";
+                return false;
             }
 
             Clan clan = null;
@@ -828,9 +834,86 @@ namespace MultiplayerCampaignRebuildLayer
             catch (Exception ex)
             {
                 error = ex.Message;
+                RollbackPartialCreation(party, hero, clan);
                 HostConsole.WriteLine("[!] Guest entity creation failed: " + ex);
                 return false;
             }
+        }
+
+        private static void RollbackPartialCreation(
+            MobileParty party,
+            Hero hero,
+            Clan clan)
+        {
+            // Use Bannerlord's own destruction actions when available. Reflection
+            // keeps this compatible with the supported game assemblies.
+            try
+            {
+                if (party != null)
+                {
+                    object partyTarget = party.Party != null ? (object)party.Party : party;
+                    TryInvokeDestroyAction(
+                        "TaleWorlds.CampaignSystem.Actions.DestroyPartyAction",
+                        partyTarget);
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (hero != null)
+                    TryInvokeDestroyAction(
+                        "TaleWorlds.CampaignSystem.Actions.DestroyHeroAction",
+                        hero);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (clan != null)
+                    TryInvokeDestroyAction(
+                        "TaleWorlds.CampaignSystem.Actions.DestroyClanAction",
+                        clan);
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool TryInvokeDestroyAction(
+            string actionTypeName,
+            object target)
+        {
+            if (target == null)
+                return false;
+
+            Type actionType = AccessTools.TypeByName(actionTypeName);
+            if (actionType == null)
+                return false;
+
+            MethodInfo[] methods = actionType.GetMethods(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo method = methods[i];
+                if (!string.Equals(method.Name, "Apply", StringComparison.Ordinal))
+                    continue;
+
+                ParameterInfo[] parameters = method.GetParameters();
+                if (parameters.Length != 1 ||
+                    !parameters[0].ParameterType.IsInstanceOfType(target))
+                    continue;
+
+                method.Invoke(null, new object[] { target });
+                return true;
+            }
+
+            return false;
         }
 
         private static void ActivateHero(Hero hero)
