@@ -2756,7 +2756,9 @@ namespace MultiplayerCampaignRebuildLayer
                     if (result == null || !result.Successful)
                         throw new InvalidOperationException("The transferred host campaign save could not be loaded.");
 
-                    MBSaveLoad.OnStartGame(result);
+                    SandBoxGameManager sandboxManager =
+                        new SandBoxGameManager(result);
+
                     lock (Sync)
                     {
                         _phase = LoadPhase.WaitingForCampaign;
@@ -2764,7 +2766,7 @@ namespace MultiplayerCampaignRebuildLayer
                     }
 
                     HostConsole.WriteLine("[*] Starting the received host campaign...");
-                    MBGameManager.StartNewGame(new SandBoxGameManager(result));
+                    MBGameManager.StartNewGame(sandboxManager);
                 }
                 catch (Exception ex)
                 {
