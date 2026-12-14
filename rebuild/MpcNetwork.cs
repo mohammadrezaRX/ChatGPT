@@ -8973,6 +8973,13 @@ namespace MultiplayerCampaign
             new ConcurrentQueue<
                 NetworkMessage>();
 
+        // Bound queued packets so a large campaign save cannot accumulate
+        // without limit while the game thread is busy loading or applying data.
+        private const int IncomingQueueCapacity = 32;
+        private readonly SemaphoreSlim _incomingSlots =
+            new SemaphoreSlim(IncomingQueueCapacity, IncomingQueueCapacity);
+        private readonly object _incomingSync = new object();
+
         private TcpClient _tcpClient;
 
         private NetworkStream _stream;
@@ -9022,9 +9029,27 @@ namespace MultiplayerCampaign
         {
             _worldReady = false;
             _worldLoaded = false;
+            ClearIncomingMessages();
+        }
 
-            while (_incoming.TryDequeue(out _))
+        private void ReleaseIncomingSlot()
+        {
+            try
             {
+                _incomingSlots.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+                // A concurrent reset already returned the queue's slot.
+            }
+        }
+
+        private void ClearIncomingMessages()
+        {
+            lock (_incomingSync)
+            {
+                while (_incoming.TryDequeue(out _))
+                    ReleaseIncomingSlot();
             }
         }
 
@@ -9188,9 +9213,7 @@ namespace MultiplayerCampaign
                     _stream = null;
                     _tcpClient = null;
 
-                    while (_incoming.TryDequeue(out _))
-                    {
-                    }
+                    ClearIncomingMessages();
 
                     HandshakeState.Reset();
                     NetworkIdentityService.Reset();
@@ -9214,6 +9237,10 @@ namespace MultiplayerCampaign
         private async Task ReceiveLoopAsync(
             CancellationToken token)
         {
+            NetworkStream receiveStream = _stream;
+            if (receiveStream == null)
+                return;
+
             try
             {
                 while (
@@ -9221,7 +9248,7 @@ namespace MultiplayerCampaign
                 {
                     byte[] lengthBytes =
                         await ReadExactAsync(
-                            _stream,
+                            receiveStream,
                             4,
                             token
                         );
@@ -9251,7 +9278,7 @@ namespace MultiplayerCampaign
 
                     byte[] body =
                         await ReadExactAsync(
-                            _stream,
+                            receiveStream,
                             length,
                             token
                         );
@@ -9298,13 +9325,37 @@ namespace MultiplayerCampaign
                         );
                     }
 
-                    _incoming.Enqueue(
-                        new NetworkMessage
+                    // Apply TCP backpressure when the game thread has not
+                    // consumed earlier packets. This keeps transfer memory bounded.
+                    await _incomingSlots.WaitAsync(token);
+
+                    bool enqueued = false;
+                    try
+                    {
+                        lock (_incomingSync)
                         {
-                            Type = type,
-                            Payload = payload
+                            if (!token.IsCancellationRequested &&
+                                ReferenceEquals(_stream, receiveStream))
+                            {
+                                _incoming.Enqueue(
+                                    new NetworkMessage
+                                    {
+                                        Type = type,
+                                        Payload = payload
+                                    }
+                                );
+                                enqueued = true;
+                            }
                         }
-                    );
+                    }
+                    finally
+                    {
+                        if (!enqueued)
+                            ReleaseIncomingSlot();
+                    }
+
+                    if (!enqueued)
+                        return;
                 }
             }
             catch (OperationCanceledException)
@@ -9376,18 +9427,19 @@ namespace MultiplayerCampaign
 
         public void Update()
         {
-            while (
-                _incoming.TryDequeue(
-                    out NetworkMessage message))
+            while (true)
             {
-                if (message == null)
+                NetworkMessage message;
+                lock (_incomingSync)
                 {
-                    continue;
+                    if (!_incoming.TryDequeue(out message))
+                        break;
                 }
 
                 try
                 {
-                    ProcessMessage(message);
+                    if (message != null)
+                        ProcessMessage(message);
                 }
                 catch (Exception ex)
                 {
@@ -9395,6 +9447,10 @@ namespace MultiplayerCampaign
                         "[!] Network message error: " +
                         ex.Message
                     );
+                }
+                finally
+                {
+                    ReleaseIncomingSlot();
                 }
             }
         }
@@ -9854,11 +9910,7 @@ namespace MultiplayerCampaign
             _connectionRunning =
                 false;
 
-            while (
-                _incoming.TryDequeue(
-                    out _))
-            {
-            }
+            ClearIncomingMessages();
 
             HandshakeState.Reset();
             NetworkIdentityService.Reset();
