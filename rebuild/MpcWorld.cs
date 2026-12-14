@@ -2955,7 +2955,8 @@ namespace MultiplayerCampaignRebuildLayer
                     _heroId = "";
                     _clanId = "";
                     _partyId = "";
-                    _clientSaveName = null;
+                    // Keep the temporary save name until the guest exits this
+                    // campaign; cleanup is safe only after returning to menu.
                 }
 
                 HostConsole.WriteLine(
