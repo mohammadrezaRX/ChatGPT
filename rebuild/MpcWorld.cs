@@ -372,7 +372,10 @@ public static class MultiplayerWorldTransfer
 
     private static byte[] _worldData;
     private static DateTime _lastPacketUtc;
+    private static DateTime _awaitingBeginUtc;
+    private static bool _awaitingBegin;
     private const double ReceiveIdleTimeoutSeconds = 45.0;
+    private const double BeginWaitTimeoutSeconds = 110.0;
 
     public static bool IsReceiving
     {
@@ -393,6 +396,16 @@ public static class MultiplayerWorldTransfer
             {
                 return _complete;
             }
+        }
+    }
+
+    public static void ArmForIncomingTransfer()
+    {
+        lock (Sync)
+        {
+            _awaitingBegin = true;
+            _awaitingBeginUtc = DateTime.UtcNow;
+            _lastPacketUtc = DateTime.MinValue;
         }
     }
 
@@ -440,6 +453,8 @@ public static class MultiplayerWorldTransfer
                 _receiving = true;
                 _complete = false;
                 _worldData = null;
+                _awaitingBegin = false;
+                _awaitingBeginUtc = DateTime.MinValue;
                 _lastPacketUtc = DateTime.UtcNow;
             }
 
@@ -634,21 +649,35 @@ public static class MultiplayerWorldTransfer
 
     public static void TickTimeout()
     {
-        bool timedOut;
+        bool beginTimedOut;
+        bool receiveTimedOut;
         lock (Sync)
         {
-            timedOut = _receiving &&
+            beginTimedOut = _awaitingBegin &&
+                !_receiving &&
+                (DateTime.UtcNow - _awaitingBeginUtc).TotalSeconds > BeginWaitTimeoutSeconds;
+
+            receiveTimedOut = _receiving &&
                 _lastPacketUtc != DateTime.MinValue &&
                 (DateTime.UtcNow - _lastPacketUtc).TotalSeconds > ReceiveIdleTimeoutSeconds;
         }
 
-        if (!timedOut)
+        if (!beginTimedOut && !receiveTimedOut)
             return;
 
         Clear();
-        HostConsole.WriteLine("[!] Campaign transfer timed out while waiting for data.");
-        MpcClientCampaignTransfer.AbortTransfer(
-            "The host stopped sending campaign data before the transfer completed.");
+        if (beginTimedOut)
+        {
+            HostConsole.WriteLine("[!] Host did not begin sending the campaign save in time.");
+            MpcClientCampaignTransfer.AbortTransfer(
+                "The host did not start the campaign transfer before the timeout.");
+        }
+        else
+        {
+            HostConsole.WriteLine("[!] Campaign transfer timed out while waiting for data.");
+            MpcClientCampaignTransfer.AbortTransfer(
+                "The host stopped sending campaign data before the transfer completed.");
+        }
     }
 
 
@@ -700,6 +729,8 @@ public static class MultiplayerWorldTransfer
                 false;
 
             _lastPacketUtc = DateTime.MinValue;
+            _awaitingBegin = false;
+            _awaitingBeginUtc = DateTime.MinValue;
         }
     }
 }
@@ -2679,6 +2710,15 @@ namespace MultiplayerCampaignRebuildLayer
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
         }
 
+        public static bool IsActive
+        {
+            get
+            {
+                lock (Sync)
+                    return _phase != LoadPhase.Idle;
+            }
+        }
+
         public static void Tick(float dt)
         {
             string cleanupSaveName = null;
@@ -2709,10 +2749,6 @@ namespace MultiplayerCampaignRebuildLayer
             if (networkClient == null || !networkClient.IsConnected)
             {
                 Fail("The host disconnected before the campaign transfer finished.");
-                if (Campaign.Current != null)
-                {
-                    try { MBGameManager.EndGame(); } catch { }
-                }
                 return;
             }
 
@@ -2934,8 +2970,12 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void Fail(string message)
         {
+            bool mustExitCampaign;
             lock (Sync)
             {
+                mustExitCampaign = _phase != LoadPhase.Idle ||
+                    !string.IsNullOrWhiteSpace(_clientSaveName);
+
                 if (!string.IsNullOrWhiteSpace(_clientSaveName))
                     _pendingCleanupSaveName = _clientSaveName;
 
@@ -2954,7 +2994,11 @@ namespace MultiplayerCampaignRebuildLayer
             try { CampaignMessageFeed.Show(message); } catch { }
 
             MultiplayerWorldTransfer.Clear();
-            MpcNetworkReconnectController.RequestClientCampaignExit();
+            if (mustExitCampaign ||
+                MultiplayerNetworkClient.Instance.IsWorldLoaded ||
+                MultiplayerSessionState.IsClient)
+                MpcNetworkReconnectController.RequestClientCampaignExit();
+
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
 
             try
