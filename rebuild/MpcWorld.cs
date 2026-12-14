@@ -1599,12 +1599,11 @@ internal static class WorldTransferHostService
             return;
         }
 
-        client.Send(
+        if (!client.TrySend(
             new NetworkMessageData(
                 NetworkPacketType.WorldBegin,
-                WorldTransferPacketBuilder.BuildBegin(world.LongLength)
-            )
-        );
+                WorldTransferPacketBuilder.BuildBegin(world.LongLength))))
+            throw new IOException("Could not send the campaign-transfer header.");
 
         int offset = 0;
         while (offset < world.Length && client.IsConnected)
@@ -1613,12 +1612,11 @@ internal static class WorldTransferHostService
             byte[] chunk = new byte[count];
             Buffer.BlockCopy(world, offset, chunk, 0, count);
 
-            client.Send(
+            if (!client.TrySend(
                 new NetworkMessageData(
                     NetworkPacketType.WorldChunk,
-                    WorldTransferPacketBuilder.BuildChunk(chunk)
-                )
-            );
+                    WorldTransferPacketBuilder.BuildChunk(chunk))))
+                throw new IOException("Campaign transfer connection closed while sending data.");
 
             offset += count;
             await Task.Yield();
@@ -1626,12 +1624,11 @@ internal static class WorldTransferHostService
 
         if (client.IsConnected && offset == world.Length)
         {
-            client.Send(
+            if (!client.TrySend(
                 new NetworkMessageData(
                     NetworkPacketType.WorldComplete,
-                    WorldTransferPacketBuilder.BuildComplete()
-                )
-            );
+                    WorldTransferPacketBuilder.BuildComplete())))
+                throw new IOException("Could not send the campaign-transfer completion packet.");
         }
     }
 
