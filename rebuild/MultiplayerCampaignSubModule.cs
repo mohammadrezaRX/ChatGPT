@@ -447,6 +447,15 @@ namespace MultiplayerCampaign
 
         protected override void OnSubModuleUnloaded()
         {
+            // EndGame can unload this submodule while the host campaign is
+            // being transferred. Keep the network session alive until the
+            // guest campaign has loaded and the player has been bound.
+            if (_loadingTransferredWorld)
+            {
+                base.OnSubModuleUnloaded();
+                return;
+            }
+
             RemotePlayerManager.Clear();
 
             StopHost();
