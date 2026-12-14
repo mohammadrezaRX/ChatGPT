@@ -11281,6 +11281,8 @@ internal static class MpcNetworkReconnectController
         private static int Generation;
         private static CancellationTokenSource ActiveCts;
         private static bool ClientCampaignExitRequested;
+        private static MultiplayerNetworkClient PendingConnectClient;
+        private static string PendingConnectAddress;
 
         public static void RequestClientCampaignExit()
         {
@@ -11295,56 +11297,77 @@ internal static class MpcNetworkReconnectController
         // transferred campaign instead of leaving the guest stranded in it.
         public static void ProcessPendingClientExit()
         {
+            bool shouldExit;
             lock (Sync)
             {
-                if (!ClientCampaignExitRequested)
-                    return;
-
+                shouldExit = ClientCampaignExitRequested;
                 ClientCampaignExitRequested = false;
             }
 
-            try
+            if (shouldExit)
             {
-                MultiplayerCampaignRebuildLayer
-                    .MpcClientCampaignTransfer
-                    .Cancel();
-
-                if (Campaign.Current != null)
+                try
                 {
-                    try
+                    MultiplayerCampaignRebuildLayer
+                        .MpcClientCampaignTransfer
+                        .Cancel();
+
+                    if (Campaign.Current != null)
                     {
-                        Campaign.Current.SetTimeControlModeLock(false);
-                        Campaign.Current.TimeControlMode =
-                            (CampaignTimeControlMode)3;
+                        try
+                        {
+                            Campaign.Current.SetTimeControlModeLock(false);
+                            Campaign.Current.TimeControlMode =
+                                (CampaignTimeControlMode)3;
+                        }
+                        catch
+                        {
+                        }
                     }
-                    catch
+
+                    if (Game.Current != null)
                     {
+                        HostConsole.WriteLine(
+                            "[!] Host connection lost. Returning to the main menu."
+                        );
+                        MBGameManager.EndGame();
+                    }
+                    else
+                    {
+                        MultiplayerCampaignSubModule.EndTransferredWorldLoad();
                     }
                 }
-
-                if (Game.Current != null)
+                catch (Exception ex)
                 {
                     HostConsole.WriteLine(
-                        "[!] Host connection lost. Returning to the main menu."
+                        "[!] Could not leave the disconnected host campaign: " + ex.Message
                     );
-                    MBGameManager.EndGame();
-                }
-                else
-                {
-                    MultiplayerCampaignSubModule.EndTransferredWorldLoad();
-                }
-            }
-            catch (Exception ex)
-            {
-                HostConsole.WriteLine(
-                    "[!] Could not leave the disconnected host campaign: " + ex.Message
-                );
 
-                lock (Sync)
-                {
-                    ClientCampaignExitRequested = true;
+                    lock (Sync)
+                        ClientCampaignExitRequested = true;
                 }
             }
+
+            // A reconnect requested during an active client session is deferred
+            // until EndGame has completed. Starting TCP earlier would let the
+            // old campaign's OnGameEnd callback disconnect the new socket.
+            MultiplayerNetworkClient pendingClient = null;
+            string pendingAddress = null;
+            lock (Sync)
+            {
+                if (Game.Current == null &&
+                    PendingConnectClient != null &&
+                    !string.IsNullOrWhiteSpace(PendingConnectAddress))
+                {
+                    pendingClient = PendingConnectClient;
+                    pendingAddress = PendingConnectAddress;
+                    PendingConnectClient = null;
+                    PendingConnectAddress = null;
+                }
+            }
+
+            if (pendingClient != null)
+                StartConnection(pendingClient, pendingAddress);
         }
 
         public static void Start(MultiplayerNetworkClient client, string ip)
@@ -11352,15 +11375,40 @@ internal static class MpcNetworkReconnectController
             if (client == null)
                 return;
 
-            if (client.IsWorldLoaded || MultiplayerSessionState.IsClient)
-                RequestClientCampaignExit();
-
             if (string.IsNullOrWhiteSpace(ip))
             {
                 SetStatus(client, "CONNECTION FAILED: INVALID ADDRESS");
                 return;
             }
 
+            bool activeClientSession =
+                client.IsWorldLoaded ||
+                MultiplayerSessionState.IsClient ||
+                MultiplayerWorldTransfer.IsReceiving ||
+                MultiplayerWorldTransfer.IsComplete ||
+                MultiplayerWorldTransfer.AwaitingTransferStart ||
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsActive ||
+                (client.IsConnected && HandshakeState.WelcomeReceived);
+
+            if (activeClientSession)
+            {
+                lock (Sync)
+                {
+                    PendingConnectClient = client;
+                    PendingConnectAddress = ip.Trim();
+                    ClientCampaignExitRequested = true;
+                }
+
+                return;
+            }
+
+            StartConnection(client, ip.Trim());
+        }
+
+        private static void StartConnection(
+            MultiplayerNetworkClient client,
+            string address)
+        {
             CancellationTokenSource cts;
             int generation;
 
@@ -11383,7 +11431,7 @@ internal static class MpcNetworkReconnectController
             }
 
             SetStatus(client, "CONNECTING");
-            _ = RunConnectAsync(client, ip.Trim(), cts, generation);
+            _ = RunConnectAsync(client, address, cts, generation);
         }
 
         public static void Disconnect(MultiplayerNetworkClient client)
