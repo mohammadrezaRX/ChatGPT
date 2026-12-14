@@ -2357,6 +2357,152 @@ internal static class MpcWorldTransferRuntimeFix
 
 namespace MultiplayerCampaignRebuildLayer
 {
+    internal static class MpcSaveFilePath
+    {
+        private static string GetSaveRoot()
+        {
+            string personal = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
+            if (string.IsNullOrWhiteSpace(personal))
+                throw new InvalidOperationException("The Windows Documents folder could not be resolved.");
+
+            return Path.Combine(
+                personal,
+                "Mount and Blade II Bannerlord",
+                "Game Saves"
+            );
+        }
+
+        public static string BuildPath(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                throw new ArgumentException("A save name is required.", "saveName");
+
+            string root = GetSaveRoot();
+            string directory = ResolveWriteDirectory(root);
+            Directory.CreateDirectory(directory);
+            return Path.Combine(directory, saveName + ".sav");
+        }
+
+        public static string FindExistingPath(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                return null;
+
+            string root = GetSaveRoot();
+            if (!Directory.Exists(root))
+                return null;
+
+            string fileName = saveName + ".sav";
+            string nativePath = Path.Combine(root, "Native", fileName);
+            if (File.Exists(nativePath))
+                return nativePath;
+
+            string rootPath = Path.Combine(root, fileName);
+            if (File.Exists(rootPath))
+                return rootPath;
+
+            try
+            {
+                string[] matches = Directory.GetFiles(
+                    root,
+                    fileName,
+                    SearchOption.AllDirectories
+                );
+
+                if (matches.Length == 1)
+                    return matches[0];
+
+                if (matches.Length > 1)
+                {
+                    string latestPath = null;
+                    DateTime latestWrite = DateTime.MinValue;
+
+                    for (int i = 0; i < matches.Length; i++)
+                    {
+                        DateTime writeTime = File.GetLastWriteTimeUtc(matches[i]);
+                        if (writeTime > latestWrite)
+                        {
+                            latestWrite = writeTime;
+                            latestPath = matches[i];
+                        }
+                    }
+
+                    return latestPath;
+                }
+            }
+            catch
+            {
+                // A custom save directory may be inaccessible; callers report
+                // the missing save through the normal transfer error path.
+            }
+
+            return null;
+        }
+
+        private static string ResolveWriteDirectory(string root)
+        {
+            string nativeDirectory = Path.Combine(root, "Native");
+
+            // Prefer Native when it already contains real campaign saves.
+            if (Directory.Exists(nativeDirectory))
+            {
+                try
+                {
+                    if (Directory.GetFiles(
+                        nativeDirectory,
+                        "*.sav",
+                        SearchOption.TopDirectoryOnly).Length > 0)
+                        return nativeDirectory;
+                }
+                catch
+                {
+                }
+            }
+
+            if (Directory.Exists(root))
+            {
+                try
+                {
+                    string[] rootSaves = Directory.GetFiles(
+                        root,
+                        "*.sav",
+                        SearchOption.TopDirectoryOnly);
+
+                    if (rootSaves.Length > 0)
+                        return root;
+
+                    string[] allSaves = Directory.GetFiles(
+                        root,
+                        "*.sav",
+                        SearchOption.AllDirectories
+                    );
+
+                    string latestDirectory = null;
+                    DateTime latestWrite = DateTime.MinValue;
+
+                    for (int i = 0; i < allSaves.Length; i++)
+                    {
+                        DateTime writeTime = File.GetLastWriteTimeUtc(allSaves[i]);
+                        if (writeTime > latestWrite)
+                        {
+                            latestWrite = writeTime;
+                            latestDirectory = Path.GetDirectoryName(allSaves[i]);
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(latestDirectory))
+                        return latestDirectory;
+                }
+                catch
+                {
+                }
+            }
+
+            // Standard Bannerlord campaign save location for a fresh profile.
+            return nativeDirectory;
+        }
+    }
+
     internal static class MpcHostCampaignSaveTransfer
     {
         private const string SaveNamePrefix = "mcc_h_";
@@ -2373,15 +2519,7 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static string BuildSavePath(string saveName)
         {
-            if (string.IsNullOrWhiteSpace(saveName))
-                throw new ArgumentException("A host transfer save name is required.", "saveName");
-
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                "Mount and Blade II Bannerlord",
-                "Game Saves",
-                saveName + ".sav"
-            );
+            return MpcSaveFilePath.BuildPath(saveName);
         }
 
         public static void Begin(
@@ -2476,8 +2614,6 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
             }
 
-            string savePath = BuildSavePath(saveName);
-
             if (client == null || !client.IsConnected)
             {
                 FinishWithError("The joining player disconnected while the host save was being prepared.");
@@ -2504,7 +2640,8 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                if (!File.Exists(savePath))
+                string savePath = MpcSaveFilePath.FindExistingPath(saveName);
+                if (string.IsNullOrWhiteSpace(savePath) || !File.Exists(savePath))
                     return;
 
                 FileInfo info = new FileInfo(savePath);
@@ -2613,15 +2750,7 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static string BuildSavePath(string saveName)
         {
-            if (string.IsNullOrWhiteSpace(saveName))
-                throw new ArgumentException("A guest transfer save name is required.", "saveName");
-
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                "Mount and Blade II Bannerlord",
-                "Game Saves",
-                saveName + ".sav"
-            );
+            return MpcSaveFilePath.BuildPath(saveName);
         }
 
         private static bool CleanupTemporarySave(string saveName)
@@ -2640,7 +2769,10 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                string savePath = BuildSavePath(saveName);
+                string savePath =
+                    MpcSaveFilePath.FindExistingPath(saveName) ??
+                    BuildSavePath(saveName);
+
                 if (File.Exists(savePath))
                     File.Delete(savePath);
 
@@ -2698,7 +2830,10 @@ namespace MultiplayerCampaignRebuildLayer
                     }
 
                     if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
-                        throw new InvalidOperationException("Bannerlord did not register the received campaign save.");
+                        throw new InvalidOperationException(
+                            "Bannerlord did not register the received campaign save at: " +
+                            clientSavePath
+                        );
 
                     _clientSaveName = clientSaveName;
                     _heroId = heroId;
