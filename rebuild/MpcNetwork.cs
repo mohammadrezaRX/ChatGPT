@@ -96,6 +96,7 @@ internal sealed class HostClientConnection
         new object();
 
     private bool _closed;
+    private readonly DateTime _acceptedUtc = DateTime.UtcNow;
 
     public string PlayerId
     {
@@ -151,6 +152,14 @@ internal sealed class HostClientConnection
         }
     }
 
+    public bool HasHandshakeTimedOut
+    {
+        get
+        {
+            return string.IsNullOrWhiteSpace(PlayerId) &&
+                (DateTime.UtcNow - _acceptedUtc).TotalSeconds > 15.0;
+        }
+    }
 
     public HostClientConnection(
         MultiplayerCampaignHost host,
@@ -304,32 +313,35 @@ internal sealed class HostClientConnection
         int count,
         CancellationToken token)
     {
-        byte[] buffer =
-            new byte[count];
+        int idleTimeoutSeconds =
+            string.IsNullOrWhiteSpace(PlayerId)
+                ? 15
+                : (Ready ? 30 : 180);
 
-        int offset = 0;
-
-        while (
-            offset <
-            count)
+        using (CancellationTokenSource idleTimeout =
+            CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            int read =
-                await _stream.ReadAsync(
+            idleTimeout.CancelAfter(TimeSpan.FromSeconds(idleTimeoutSeconds));
+
+            byte[] buffer = new byte[count];
+            int offset = 0;
+
+            while (offset < count)
+            {
+                int read = await _stream.ReadAsync(
                     buffer,
                     offset,
                     count - offset,
-                    token
-                );
+                    idleTimeout.Token);
 
-            if (read <= 0)
-            {
-                return null;
+                if (read <= 0)
+                    return null;
+
+                offset += read;
             }
 
-            offset += read;
+            return buffer;
         }
-
-        return buffer;
     }
 
 
@@ -562,43 +574,34 @@ internal sealed class HostClientConnection
      * ========================================================
      */
 
-    public void Send(
-        NetworkMessageData message)
+    public void Send(NetworkMessageData message)
     {
-        if (
-            message == null ||
-            _closed)
+        TrySend(message);
+    }
+
+    public bool TrySend(NetworkMessageData message)
+    {
+        if (message == null || _closed || _stream == null)
+            return false;
+
+        try
         {
-            return;
-        }
+            byte[] frame = NetworkProtocol.BuildFrame(message.Type, message.Payload);
 
-        byte[] frame =
-            NetworkProtocol.BuildFrame(
-                message.Type,
-                message.Payload
-            );
-
-        lock (_sendLock)
-        {
-            if (_closed)
+            lock (_sendLock)
             {
-                return;
-            }
+                if (_closed || _stream == null)
+                    return false;
 
-            try
-            {
-                _stream.Write(
-                    frame,
-                    0,
-                    frame.Length
-                );
-
+                _stream.Write(frame, 0, frame.Length);
                 _stream.Flush();
+                return true;
             }
-            catch
-            {
-                Close();
-            }
+        }
+        catch
+        {
+            Close();
+            return false;
         }
     }
 
@@ -8451,8 +8454,7 @@ public sealed class MultiplayerCampaignHost
                 continue;
             }
 
-            if (
-                !client.IsConnected)
+            if (!client.IsConnected || client.HasHandshakeTimedOut)
             {
                 client.Close();
             }
@@ -9014,6 +9016,16 @@ namespace MultiplayerCampaign
             MultiplayerCampaignVM vm)
         {
             _vm = vm;
+        }
+
+        public void ResetForNewConnection()
+        {
+            _worldReady = false;
+            _worldLoaded = false;
+
+            while (_incoming.TryDequeue(out _))
+            {
+            }
         }
 
         public void SetStatusDirect(
@@ -11295,7 +11307,10 @@ internal static class MpcNetworkReconnectController
                     catch
                     {
                     }
+                }
 
+                if (Game.Current != null)
+                {
                     HostConsole.WriteLine(
                         "[!] Host connection lost. Returning to the main menu."
                     );
@@ -11324,6 +11339,9 @@ internal static class MpcNetworkReconnectController
             if (client == null)
                 return;
 
+            if (client.IsWorldLoaded || MultiplayerSessionState.IsClient)
+                RequestClientCampaignExit();
+
             if (string.IsNullOrWhiteSpace(ip))
             {
                 SetStatus(client, "CONNECTION FAILED: INVALID ADDRESS");
@@ -11336,6 +11354,7 @@ internal static class MpcNetworkReconnectController
             lock (Sync)
             {
                 CancelAndClose(client);
+                client.ResetForNewConnection();
                 generation = ++Generation;
 
                 ResetNetworkState();
@@ -11540,9 +11559,20 @@ internal static class MpcNetworkReconnectController
         {
             try { HandshakeState.Reset(); } catch { }
             try { NetworkIdentityService.Reset(); } catch { }
+            try { MultiplayerSessionState.Reset(); } catch { }
+            try { MultiplayerSessionId.Reset(); } catch { }
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Connecting); } catch { }
             try { WorldTransferService.Reset(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
+            try { MpcClientPartyRosterMirror.Clear(); } catch { }
+            try { MpcClientWorldRelationsMirror.Clear(); } catch { }
+            try { MpcClientMapMotion.Clear(); } catch { }
+            try { MpcClientParty.Clear(); } catch { }
+            try
+            {
+                MultiplayerCampaignRebuildLayer.MpcSession.SetRemoteEntities("", "", "");
+            }
+            catch { }
         }
 
         private static void SetStatus(MultiplayerNetworkClient client, string message)
