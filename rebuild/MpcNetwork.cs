@@ -9328,41 +9328,44 @@ namespace MultiplayerCampaign
             }
         }
 
-        private static async Task<byte[]>
+        private async Task<byte[]>
             ReadExactAsync(
                 NetworkStream stream,
                 int count,
                 CancellationToken token)
         {
             if (stream == null)
-            {
                 return null;
-            }
 
-            byte[] buffer =
-                new byte[count];
+            int idleTimeoutSeconds =
+                !HandshakeState.WelcomeReceived
+                    ? 20
+                    : (_worldLoaded ? 30 : 180);
 
-            int offset = 0;
-
-            while (offset < count)
+            using (CancellationTokenSource idleTimeout =
+                CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                int read =
-                    await stream.ReadAsync(
+                idleTimeout.CancelAfter(TimeSpan.FromSeconds(idleTimeoutSeconds));
+
+                byte[] buffer = new byte[count];
+                int offset = 0;
+
+                while (offset < count)
+                {
+                    int read = await stream.ReadAsync(
                         buffer,
                         offset,
                         count - offset,
-                        token
-                    );
+                        idleTimeout.Token);
 
-                if (read <= 0)
-                {
-                    return null;
+                    if (read <= 0)
+                        return null;
+
+                    offset += read;
                 }
 
-                offset += read;
+                return buffer;
             }
-
-            return buffer;
         }
 
         /*
