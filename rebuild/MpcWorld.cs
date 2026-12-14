@@ -399,6 +399,15 @@ public static class MultiplayerWorldTransfer
         }
     }
 
+    public static bool AwaitingTransferStart
+    {
+        get
+        {
+            lock (Sync)
+                return _awaitingBegin;
+        }
+    }
+
     public static void ArmForIncomingTransfer()
     {
         lock (Sync)
