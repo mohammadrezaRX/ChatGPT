@@ -11478,6 +11478,7 @@ internal static class MpcNetworkReconnectController
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
             try { MpcClientMapMotion.Clear(); } catch { }
             try { MpcClientParty.Clear(); } catch { }
+            try { WorldRevisionState.Clear(); } catch { }
             try
             {
                 MultiplayerCampaignRebuildLayer.MpcSession
