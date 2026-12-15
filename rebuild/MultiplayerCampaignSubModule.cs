@@ -121,6 +121,11 @@ namespace MultiplayerCampaign
                 }
             );
 
+            RunApplicationStep(
+                "Campaign receive watchdog",
+                () => MultiplayerWorldTransfer.TickTimeout()
+            );
+
             // Advance transfer state on the game thread, including while there is no Campaign.
             RunApplicationStep(
                 "Client campaign-transfer tick",
