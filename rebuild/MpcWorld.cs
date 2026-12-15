@@ -1532,6 +1532,144 @@ namespace MultiplayerCampaignRebuildLayer
 
 namespace MultiplayerCampaignRebuildLayer
 {
+    internal static class MpcSaveFilePath
+    {
+        private static string GetSaveRoot()
+        {
+            // FilePaths.SavePath can resolve to the Native subfolder itself.
+            // Normalize it to the Game Saves root before searching child folders.
+            try
+            {
+                string resolved = FilePaths.SavePath.Path;
+                if (!string.IsNullOrWhiteSpace(resolved))
+                {
+                    string fullPath = Path.GetFullPath(resolved);
+                    string leaf = Path.GetFileName(
+                        fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    );
+                    if (string.Equals(leaf, "Native", StringComparison.OrdinalIgnoreCase))
+                    {
+                        DirectoryInfo parent = Directory.GetParent(fullPath);
+                        if (parent != null)
+                            return parent.FullName;
+                    }
+
+                    return fullPath;
+                }
+            }
+            catch
+            {
+            }
+
+            string personal = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
+            if (string.IsNullOrWhiteSpace(personal))
+                throw new InvalidOperationException("Bannerlord's save directory could not be resolved.");
+
+            return Path.Combine(personal, "Mount and Blade II Bannerlord", "Game Saves");
+        }
+
+        public static string BuildPath(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                throw new ArgumentException("A save name is required.", "saveName");
+
+            string root = GetSaveRoot();
+            string directory = ResolveWriteDirectory(root);
+            Directory.CreateDirectory(directory);
+            return Path.Combine(directory, saveName + ".sav");
+        }
+
+        public static string FindExistingPath(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                return null;
+
+            string root = GetSaveRoot();
+            if (!Directory.Exists(root))
+                return null;
+
+            string fileName = saveName + ".sav";
+            string nativePath = Path.Combine(root, "Native", fileName);
+            if (File.Exists(nativePath))
+                return nativePath;
+
+            string rootPath = Path.Combine(root, fileName);
+            if (File.Exists(rootPath))
+                return rootPath;
+
+            try
+            {
+                string[] matches = Directory.GetFiles(root, fileName, SearchOption.AllDirectories);
+                if (matches.Length == 1)
+                    return matches[0];
+
+                string latestPath = null;
+                DateTime latestWrite = DateTime.MinValue;
+                for (int i = 0; i < matches.Length; i++)
+                {
+                    DateTime writeTime = File.GetLastWriteTimeUtc(matches[i]);
+                    if (writeTime > latestWrite)
+                    {
+                        latestWrite = writeTime;
+                        latestPath = matches[i];
+                    }
+                }
+
+                return latestPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ResolveWriteDirectory(string root)
+        {
+            string nativeDirectory = Path.Combine(root, "Native");
+            if (Directory.Exists(nativeDirectory))
+            {
+                try
+                {
+                    if (Directory.GetFiles(nativeDirectory, "*.sav", SearchOption.TopDirectoryOnly).Length > 0)
+                        return nativeDirectory;
+                }
+                catch
+                {
+                }
+            }
+
+            if (Directory.Exists(root))
+            {
+                try
+                {
+                    if (Directory.GetFiles(root, "*.sav", SearchOption.TopDirectoryOnly).Length > 0)
+                        return root;
+
+                    string[] saves = Directory.GetFiles(root, "*.sav", SearchOption.AllDirectories);
+                    string latestDirectory = null;
+                    DateTime latestWrite = DateTime.MinValue;
+                    for (int i = 0; i < saves.Length; i++)
+                    {
+                        DateTime writeTime = File.GetLastWriteTimeUtc(saves[i]);
+                        if (writeTime > latestWrite)
+                        {
+                            latestWrite = writeTime;
+                            latestDirectory = Path.GetDirectoryName(saves[i]);
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(latestDirectory))
+                        return latestDirectory;
+                }
+                catch
+                {
+                }
+            }
+
+            return nativeDirectory;
+        }
+    }
+
     internal static class MpcHostCampaignSaveTransfer
     {
         private const string SaveNamePrefix = "mcc_h_";
@@ -1548,15 +1686,7 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static string BuildSavePath(string saveName)
         {
-            if (string.IsNullOrWhiteSpace(saveName))
-                throw new ArgumentException("A host transfer save name is required.", "saveName");
-
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                "Mount and Blade II Bannerlord",
-                "Game Saves",
-                saveName + ".sav"
-            );
+            return MpcSaveFilePath.BuildPath(saveName);
         }
 
         public static void Begin(
@@ -1652,7 +1782,7 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
             }
 
-            string savePath = BuildSavePath(saveName);
+            string savePath = MpcSaveFilePath.FindExistingPath(saveName) ?? BuildSavePath(saveName);
 
             if (client == null || !client.IsConnected)
             {
@@ -1866,15 +1996,7 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static string BuildSavePath(string saveName)
         {
-            if (string.IsNullOrWhiteSpace(saveName))
-                throw new ArgumentException("A guest transfer save name is required.", "saveName");
-
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                "Mount and Blade II Bannerlord",
-                "Game Saves",
-                saveName + ".sav"
-            );
+            return MpcSaveFilePath.BuildPath(saveName);
         }
 
         public static bool BeginLoad(
@@ -2028,9 +2150,12 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
             }
 
-            if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 120.0)
+            if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 600.0)
             {
-                Fail("The host campaign did not finish loading within two minutes.");
+                Fail(
+                    "The host campaign did not finish loading within ten minutes (stage: " +
+                    phase.ToString() + ")."
+                );
                 return;
             }
 
