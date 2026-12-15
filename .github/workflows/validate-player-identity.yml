@@ -2,7 +2,7 @@ name: Validate LAN Player Identity
 
 on:
   push:
-    branches: [lan-independent-player-heroes]
+    branches: [lan-independent-player-heroes, fix/final-build48-campaign-join]
   workflow_dispatch:
 
 permissions:
