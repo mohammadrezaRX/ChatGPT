@@ -281,6 +281,12 @@ internal sealed class HostClientConnection
         }
         catch (OperationCanceledException)
         {
+            if (!token.IsCancellationRequested)
+            {
+                HostConsole.WriteLine(
+                    "[!] Client connection idle timeout while waiting for its next packet."
+                );
+            }
         }
         catch (Exception ex)
         {
@@ -316,7 +322,7 @@ internal sealed class HostClientConnection
         int idleTimeoutSeconds =
             string.IsNullOrWhiteSpace(PlayerId)
                 ? 15
-                : (Ready ? 30 : 360);
+                : (Ready ? 30 : 900);
 
         using (CancellationTokenSource idleTimeout =
             CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -9360,6 +9366,12 @@ namespace MultiplayerCampaign
             }
             catch (OperationCanceledException)
             {
+                if (!token.IsCancellationRequested)
+                {
+                    HostConsole.WriteLine(
+                        "[!] MCC receive loop idle timeout while waiting for host data."
+                    );
+                }
             }
             catch (Exception ex)
             {
@@ -9391,7 +9403,7 @@ namespace MultiplayerCampaign
             int idleTimeoutSeconds =
                 !HandshakeState.WelcomeReceived
                     ? 20
-                    : (_worldLoaded ? 90 : 180);
+                    : (_worldLoaded ? 90 : 900);
 
             using (CancellationTokenSource idleTimeout =
                 CancellationTokenSource.CreateLinkedTokenSource(token))
