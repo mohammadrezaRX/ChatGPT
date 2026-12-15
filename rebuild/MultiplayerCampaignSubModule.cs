@@ -107,6 +107,27 @@ namespace MultiplayerCampaign
             MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
 
             /*
+             * Keep draining network packets on the game thread while the
+             * campaign is being replaced. OnCampaignTick stops during the
+             * main-menu transition, but the transfer can still be active.
+             */
+            if (Game.Current == null ||
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsActive)
+            {
+                try
+                {
+                    MultiplayerNetworkClient.Instance.Update();
+                }
+                catch (Exception ex)
+                {
+                    HostConsole.WriteLine(
+                        "[!] Network update during campaign transition failed: " +
+                        ex.Message
+                    );
+                }
+            }
+
+            /*
              * The transferred campaign must survive the old Campaign
              * being closed. This loader therefore advances from the
              * module tick, including while Bannerlord is at the menu.
