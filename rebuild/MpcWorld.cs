@@ -560,6 +560,7 @@ public static class MultiplayerWorldTransfer
         string partyId =
             MultiplayerCampaignRebuildLayer.MpcSession.HostPartyId;
 
+        DateTime guestStageStartedUtc = DateTime.UtcNow;
         if (!MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.BeginLoad(
                 world,
                 heroId,
@@ -574,7 +575,16 @@ public static class MultiplayerWorldTransfer
 
         // Acknowledge only after the complete byte stream was verified,
         // written to the guest save slot, and registered by Bannerlord.
-        return WorldTransferPacketBuilder.BuildReceiptAck(world);
+        DateTime receiptHashStartedUtc = DateTime.UtcNow;
+        byte[] receipt = WorldTransferPacketBuilder.BuildReceiptAck(world);
+        double receiptHashSeconds = (DateTime.UtcNow - receiptHashStartedUtc).TotalSeconds;
+        double guestStageSeconds = (DateTime.UtcNow - guestStageStartedUtc).TotalSeconds;
+        HostConsole.WriteLine(
+            "[TRANSFER PERF] Guest save registration and receipt hash completed in " +
+            guestStageSeconds.ToString("F2") + " s (receipt SHA-256: " +
+            receiptHashSeconds.ToString("F2") + " s)."
+        );
+        return receipt;
     }
 
 
@@ -2126,7 +2136,15 @@ namespace MultiplayerCampaignRebuildLayer
                         throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                     Directory.CreateDirectory(directory);
+                    DateTime guestWriteStartedUtc = DateTime.UtcNow;
                     File.WriteAllBytes(clientSavePath, saveBytes);
+                    double guestWriteSeconds = (DateTime.UtcNow - guestWriteStartedUtc).TotalSeconds;
+                    HostConsole.WriteLine(
+                        "[TRANSFER PERF] Guest wrote " +
+                        (saveBytes.Length / (1024.0 * 1024.0)).ToString("F1") +
+                        " MiB to its save folder in " +
+                        guestWriteSeconds.ToString("F2") + " s."
+                    );
 
                     if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
                         throw new InvalidOperationException("Bannerlord did not register the received campaign save.");
