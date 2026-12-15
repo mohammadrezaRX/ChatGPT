@@ -2938,9 +2938,12 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
             }
 
-            if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 120.0)
+            if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 600.0)
             {
-                Fail("The host campaign did not finish loading within two minutes.");
+                Fail(
+                    "The host campaign did not finish loading within ten minutes (stage: " +
+                    phase.ToString() + ")."
+                );
                 return;
             }
 
