@@ -107,21 +107,27 @@ namespace MultiplayerCampaign
             MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
 
             /*
-             * Keep draining network packets on the game thread while the
-             * campaign is being replaced. OnCampaignTick stops during the
-             * main-menu transition, but the transfer can still be active.
+             * Drain the bounded inbound TCP message queue on the game thread
+             * in every game state. Restricting this to the main menu or an
+             * already-active save load deadlocks joins started from an
+             * existing campaign: Welcome/WorldBegin/WorldChunk/WorldComplete
+             * cannot be processed, so the transfer can never become active.
+             *
+             * Update processes at most IncomingQueueCapacity messages per
+             * frame, so this remains bounded while allowing TCP backpressure.
              */
-            if (Game.Current == null ||
-                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsActive)
+            MultiplayerNetworkClient networkClient =
+                MultiplayerNetworkClient.Instance;
+            if (networkClient != null)
             {
                 try
                 {
-                    MultiplayerNetworkClient.Instance.Update();
+                    networkClient.Update();
                 }
                 catch (Exception ex)
                 {
                     HostConsole.WriteLine(
-                        "[!] Network update during campaign transition failed: " +
+                        "[!] Network update failed: " +
                         ex.Message
                     );
                 }
