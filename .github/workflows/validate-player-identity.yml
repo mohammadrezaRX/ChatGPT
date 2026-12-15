@@ -2,7 +2,7 @@ name: Validate LAN Player Identity
 
 on:
   push:
-    branches: [lan-independent-player-heroes]
+    branches: [lan-independent-player-heroes, perf/campaign-transfer-throughput]
   workflow_dispatch:
 
 permissions:
