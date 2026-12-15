@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - lan-two-player-stability
+      - fix/authoritative-live-campaign-transfer
   workflow_dispatch:
 
 permissions:

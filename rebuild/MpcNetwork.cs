@@ -96,6 +96,7 @@ internal sealed class HostClientConnection
         new object();
 
     private bool _closed;
+    private readonly DateTime _acceptedUtc = DateTime.UtcNow;
 
     public string PlayerId
     {
@@ -151,6 +152,14 @@ internal sealed class HostClientConnection
         }
     }
 
+    public bool HasHandshakeTimedOut
+    {
+        get
+        {
+            return string.IsNullOrWhiteSpace(PlayerId) &&
+                (DateTime.UtcNow - _acceptedUtc).TotalSeconds > 15.0;
+        }
+    }
 
     public HostClientConnection(
         MultiplayerCampaignHost host,
@@ -272,6 +281,12 @@ internal sealed class HostClientConnection
         }
         catch (OperationCanceledException)
         {
+            if (!token.IsCancellationRequested)
+            {
+                HostConsole.WriteLine(
+                    "[!] Client connection idle timeout while waiting for its next packet."
+                );
+            }
         }
         catch (Exception ex)
         {
@@ -304,32 +319,35 @@ internal sealed class HostClientConnection
         int count,
         CancellationToken token)
     {
-        byte[] buffer =
-            new byte[count];
+        int idleTimeoutSeconds =
+            string.IsNullOrWhiteSpace(PlayerId)
+                ? 15
+                : (Ready ? 30 : 900);
 
-        int offset = 0;
-
-        while (
-            offset <
-            count)
+        using (CancellationTokenSource idleTimeout =
+            CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            int read =
-                await _stream.ReadAsync(
+            idleTimeout.CancelAfter(TimeSpan.FromSeconds(idleTimeoutSeconds));
+
+            byte[] buffer = new byte[count];
+            int offset = 0;
+
+            while (offset < count)
+            {
+                int read = await _stream.ReadAsync(
                     buffer,
                     offset,
                     count - offset,
-                    token
-                );
+                    idleTimeout.Token);
 
-            if (read <= 0)
-            {
-                return null;
+                if (read <= 0)
+                    return null;
+
+                offset += read;
             }
 
-            offset += read;
+            return buffer;
         }
-
-        return buffer;
     }
 
 
@@ -562,43 +580,34 @@ internal sealed class HostClientConnection
      * ========================================================
      */
 
-    public void Send(
-        NetworkMessageData message)
+    public void Send(NetworkMessageData message)
     {
-        if (
-            message == null ||
-            _closed)
+        TrySend(message);
+    }
+
+    public bool TrySend(NetworkMessageData message)
+    {
+        if (message == null || _closed || _stream == null)
+            return false;
+
+        try
         {
-            return;
-        }
+            byte[] frame = NetworkProtocol.BuildFrame(message.Type, message.Payload);
 
-        byte[] frame =
-            NetworkProtocol.BuildFrame(
-                message.Type,
-                message.Payload
-            );
-
-        lock (_sendLock)
-        {
-            if (_closed)
+            lock (_sendLock)
             {
-                return;
-            }
+                if (_closed || _stream == null)
+                    return false;
 
-            try
-            {
-                _stream.Write(
-                    frame,
-                    0,
-                    frame.Length
-                );
-
+                _stream.Write(frame, 0, frame.Length);
                 _stream.Flush();
+                return true;
             }
-            catch
-            {
-                Close();
-            }
+        }
+        catch
+        {
+            Close();
+            return false;
         }
     }
 
@@ -8451,8 +8460,7 @@ public sealed class MultiplayerCampaignHost
                 continue;
             }
 
-            if (
-                !client.IsConnected)
+            if (!client.IsConnected || client.HasHandshakeTimedOut)
             {
                 client.Close();
             }
@@ -8971,6 +8979,13 @@ namespace MultiplayerCampaign
             new ConcurrentQueue<
                 NetworkMessage>();
 
+        // Bound queued packets so a large campaign save cannot accumulate
+        // without limit while the game thread is busy loading or applying data.
+        private const int IncomingQueueCapacity = 32;
+        private readonly SemaphoreSlim _incomingSlots =
+            new SemaphoreSlim(IncomingQueueCapacity, IncomingQueueCapacity);
+        private readonly object _incomingSync = new object();
+
         private TcpClient _tcpClient;
 
         private NetworkStream _stream;
@@ -9014,6 +9029,34 @@ namespace MultiplayerCampaign
             MultiplayerCampaignVM vm)
         {
             _vm = vm;
+        }
+
+        public void ResetForNewConnection()
+        {
+            _worldReady = false;
+            _worldLoaded = false;
+            ClearIncomingMessages();
+        }
+
+        private void ReleaseIncomingSlot()
+        {
+            try
+            {
+                _incomingSlots.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+                // A concurrent reset already returned the queue's slot.
+            }
+        }
+
+        private void ClearIncomingMessages()
+        {
+            lock (_incomingSync)
+            {
+                while (_incoming.TryDequeue(out _))
+                    ReleaseIncomingSlot();
+            }
         }
 
         public void SetStatusDirect(
@@ -9176,9 +9219,7 @@ namespace MultiplayerCampaign
                     _stream = null;
                     _tcpClient = null;
 
-                    while (_incoming.TryDequeue(out _))
-                    {
-                    }
+                    ClearIncomingMessages();
 
                     HandshakeState.Reset();
                     NetworkIdentityService.Reset();
@@ -9202,6 +9243,10 @@ namespace MultiplayerCampaign
         private async Task ReceiveLoopAsync(
             CancellationToken token)
         {
+            NetworkStream receiveStream = _stream;
+            if (receiveStream == null)
+                return;
+
             try
             {
                 while (
@@ -9209,7 +9254,7 @@ namespace MultiplayerCampaign
                 {
                     byte[] lengthBytes =
                         await ReadExactAsync(
-                            _stream,
+                            receiveStream,
                             4,
                             token
                         );
@@ -9239,7 +9284,7 @@ namespace MultiplayerCampaign
 
                     byte[] body =
                         await ReadExactAsync(
-                            _stream,
+                            receiveStream,
                             length,
                             token
                         );
@@ -9286,17 +9331,47 @@ namespace MultiplayerCampaign
                         );
                     }
 
-                    _incoming.Enqueue(
-                        new NetworkMessage
+                    // Apply TCP backpressure when the game thread has not
+                    // consumed earlier packets. This keeps transfer memory bounded.
+                    await _incomingSlots.WaitAsync(token);
+
+                    bool enqueued = false;
+                    try
+                    {
+                        lock (_incomingSync)
                         {
-                            Type = type,
-                            Payload = payload
+                            if (!token.IsCancellationRequested &&
+                                ReferenceEquals(_stream, receiveStream))
+                            {
+                                _incoming.Enqueue(
+                                    new NetworkMessage
+                                    {
+                                        Type = type,
+                                        Payload = payload
+                                    }
+                                );
+                                enqueued = true;
+                            }
                         }
-                    );
+                    }
+                    finally
+                    {
+                        if (!enqueued)
+                            ReleaseIncomingSlot();
+                    }
+
+                    if (!enqueued)
+                        return;
                 }
             }
             catch (OperationCanceledException)
             {
+                if (!token.IsCancellationRequested)
+                {
+                    HostConsole.WriteLine(
+                        "[!] MCC receive loop idle timeout while waiting for host data."
+                    );
+                }
             }
             catch (Exception ex)
             {
@@ -9316,41 +9391,44 @@ namespace MultiplayerCampaign
             }
         }
 
-        private static async Task<byte[]>
+        private async Task<byte[]>
             ReadExactAsync(
                 NetworkStream stream,
                 int count,
                 CancellationToken token)
         {
             if (stream == null)
-            {
                 return null;
-            }
 
-            byte[] buffer =
-                new byte[count];
+            int idleTimeoutSeconds =
+                !HandshakeState.WelcomeReceived
+                    ? 20
+                    : (_worldLoaded ? 90 : 900);
 
-            int offset = 0;
-
-            while (offset < count)
+            using (CancellationTokenSource idleTimeout =
+                CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                int read =
-                    await stream.ReadAsync(
+                idleTimeout.CancelAfter(TimeSpan.FromSeconds(idleTimeoutSeconds));
+
+                byte[] buffer = new byte[count];
+                int offset = 0;
+
+                while (offset < count)
+                {
+                    int read = await stream.ReadAsync(
                         buffer,
                         offset,
                         count - offset,
-                        token
-                    );
+                        idleTimeout.Token);
 
-                if (read <= 0)
-                {
-                    return null;
+                    if (read <= 0)
+                        return null;
+
+                    offset += read;
                 }
 
-                offset += read;
+                return buffer;
             }
-
-            return buffer;
         }
 
         /*
@@ -9361,18 +9439,23 @@ namespace MultiplayerCampaign
 
         public void Update()
         {
-            while (
-                _incoming.TryDequeue(
-                    out NetworkMessage message))
+            // Keep the game-thread work bounded per frame. The receive loop
+            // pauses at the queue capacity and resumes as these slots release.
+            int processed = 0;
+            while (processed < IncomingQueueCapacity)
             {
-                if (message == null)
+                NetworkMessage message;
+                lock (_incomingSync)
                 {
-                    continue;
+                    if (!_incoming.TryDequeue(out message))
+                        break;
                 }
 
+                processed++;
                 try
                 {
-                    ProcessMessage(message);
+                    if (message != null)
+                        ProcessMessage(message);
                 }
                 catch (Exception ex)
                 {
@@ -9380,6 +9463,10 @@ namespace MultiplayerCampaign
                         "[!] Network message error: " +
                         ex.Message
                     );
+                }
+                finally
+                {
+                    ReleaseIncomingSlot();
                 }
             }
         }
@@ -9573,6 +9660,8 @@ namespace MultiplayerCampaign
             MultiplayerConnectionStatus
                 .Set(MultiplayerConnectionState.SynchronizingWorld);
 
+            MultiplayerWorldTransfer.ArmForIncomingTransfer();
+
             _vm?.SetStatus(
                 "JOINED HOST - RECEIVING CAMPAIGN"
             );
@@ -9623,6 +9712,14 @@ namespace MultiplayerCampaign
             _vm?.SetStatus(
                 text
             );
+
+            if (MultiplayerWorldTransfer.IsReceiving ||
+                MultiplayerWorldTransfer.IsComplete ||
+                MultiplayerWorldTransfer.AwaitingTransferStart ||
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsActive)
+            {
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.AbortTransfer(text);
+            }
         }
 
         private void HandlePlayerSnapshot(
@@ -9829,11 +9926,7 @@ namespace MultiplayerCampaign
             _connectionRunning =
                 false;
 
-            while (
-                _incoming.TryDequeue(
-                    out _))
-            {
-            }
+            ClearIncomingMessages();
 
             HandshakeState.Reset();
             NetworkIdentityService.Reset();
@@ -11256,6 +11349,8 @@ internal static class MpcNetworkReconnectController
         private static int Generation;
         private static CancellationTokenSource ActiveCts;
         private static bool ClientCampaignExitRequested;
+        private static MultiplayerNetworkClient PendingConnectClient;
+        private static string PendingConnectAddress;
 
         public static void RequestClientCampaignExit()
         {
@@ -11270,53 +11365,77 @@ internal static class MpcNetworkReconnectController
         // transferred campaign instead of leaving the guest stranded in it.
         public static void ProcessPendingClientExit()
         {
+            bool shouldExit;
             lock (Sync)
             {
-                if (!ClientCampaignExitRequested)
-                    return;
-
+                shouldExit = ClientCampaignExitRequested;
                 ClientCampaignExitRequested = false;
             }
 
-            try
+            if (shouldExit)
             {
-                MultiplayerCampaignRebuildLayer
-                    .MpcClientCampaignTransfer
-                    .Cancel();
-
-                if (Campaign.Current != null)
+                try
                 {
-                    try
+                    MultiplayerCampaignRebuildLayer
+                        .MpcClientCampaignTransfer
+                        .Cancel();
+
+                    if (Campaign.Current != null)
                     {
-                        Campaign.Current.SetTimeControlModeLock(false);
-                        Campaign.Current.TimeControlMode =
-                            (CampaignTimeControlMode)3;
-                    }
-                    catch
-                    {
+                        try
+                        {
+                            Campaign.Current.SetTimeControlModeLock(false);
+                            Campaign.Current.TimeControlMode =
+                                (CampaignTimeControlMode)3;
+                        }
+                        catch
+                        {
+                        }
                     }
 
+                    if (Game.Current != null)
+                    {
+                        HostConsole.WriteLine(
+                            "[!] Host connection lost. Returning to the main menu."
+                        );
+                        MBGameManager.EndGame();
+                    }
+                    else
+                    {
+                        MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+                    }
+                }
+                catch (Exception ex)
+                {
                     HostConsole.WriteLine(
-                        "[!] Host connection lost. Returning to the main menu."
+                        "[!] Could not leave the disconnected host campaign: " + ex.Message
                     );
-                    MBGameManager.EndGame();
-                }
-                else
-                {
-                    MultiplayerCampaignSubModule.EndTransferredWorldLoad();
-                }
-            }
-            catch (Exception ex)
-            {
-                HostConsole.WriteLine(
-                    "[!] Could not leave the disconnected host campaign: " + ex.Message
-                );
 
-                lock (Sync)
-                {
-                    ClientCampaignExitRequested = true;
+                    lock (Sync)
+                        ClientCampaignExitRequested = true;
                 }
             }
+
+            // A reconnect requested during an active client session is deferred
+            // until EndGame has completed. Starting TCP earlier would let the
+            // old campaign's OnGameEnd callback disconnect the new socket.
+            MultiplayerNetworkClient pendingClient = null;
+            string pendingAddress = null;
+            lock (Sync)
+            {
+                if (Game.Current == null &&
+                    PendingConnectClient != null &&
+                    !string.IsNullOrWhiteSpace(PendingConnectAddress))
+                {
+                    pendingClient = PendingConnectClient;
+                    pendingAddress = PendingConnectAddress;
+                    PendingConnectClient = null;
+                    PendingConnectAddress = null;
+                }
+            }
+
+            if (pendingClient != null)
+                StartConnection(pendingClient, pendingAddress);
         }
 
         public static void Start(MultiplayerNetworkClient client, string ip)
@@ -11330,12 +11449,41 @@ internal static class MpcNetworkReconnectController
                 return;
             }
 
+            bool activeClientSession =
+                client.IsWorldLoaded ||
+                MultiplayerSessionState.IsClient ||
+                MultiplayerWorldTransfer.IsReceiving ||
+                MultiplayerWorldTransfer.IsComplete ||
+                MultiplayerWorldTransfer.AwaitingTransferStart ||
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsActive ||
+                (client.IsConnected && HandshakeState.WelcomeReceived);
+
+            if (activeClientSession)
+            {
+                lock (Sync)
+                {
+                    PendingConnectClient = client;
+                    PendingConnectAddress = ip.Trim();
+                    ClientCampaignExitRequested = true;
+                }
+
+                return;
+            }
+
+            StartConnection(client, ip.Trim());
+        }
+
+        private static void StartConnection(
+            MultiplayerNetworkClient client,
+            string address)
+        {
             CancellationTokenSource cts;
             int generation;
 
             lock (Sync)
             {
                 CancelAndClose(client);
+                client.ResetForNewConnection();
                 generation = ++Generation;
 
                 ResetNetworkState();
@@ -11351,7 +11499,7 @@ internal static class MpcNetworkReconnectController
             }
 
             SetStatus(client, "CONNECTING");
-            _ = RunConnectAsync(client, ip.Trim(), cts, generation);
+            _ = RunConnectAsync(client, address, cts, generation);
         }
 
         public static void Disconnect(MultiplayerNetworkClient client)
@@ -11386,6 +11534,7 @@ internal static class MpcNetworkReconnectController
                 SetField(client, "_worldReady", false);
                 SetField(client, "_worldLoaded", false);
                 SetPropertyBackingField(client, "IsConnected", false);
+                try { client.ResetForNewConnection(); } catch { }
             }
 
             try { HandshakeState.Reset(); } catch { }
@@ -11394,10 +11543,14 @@ internal static class MpcNetworkReconnectController
             try { MultiplayerSessionId.Reset(); } catch { }
             try { WorldTransferService.Reset(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
+            try { MultiplayerWorldSyncState.Reset(); } catch { }
+            try { WorldSynchronizationController.Reset(); } catch { }
+            try { WorldPartySynchronizer.Clear(); } catch { }
             try { MpcClientPartyRosterMirror.Clear(); } catch { }
             try { MpcClientWorldRelationsMirror.Clear(); } catch { }
             try { MpcClientMapMotion.Clear(); } catch { }
             try { MpcClientParty.Clear(); } catch { }
+            try { WorldRevisionState.Clear(); } catch { }
             try
             {
                 MultiplayerCampaignRebuildLayer.MpcSession
@@ -11540,9 +11693,24 @@ internal static class MpcNetworkReconnectController
         {
             try { HandshakeState.Reset(); } catch { }
             try { NetworkIdentityService.Reset(); } catch { }
+            try { MultiplayerSessionState.Reset(); } catch { }
+            try { MultiplayerSessionId.Reset(); } catch { }
             try { MultiplayerConnectionStatus.Set(MultiplayerConnectionState.Connecting); } catch { }
             try { WorldTransferService.Reset(); } catch { }
             try { MultiplayerWorldTransfer.Clear(); } catch { }
+            try { MultiplayerWorldSyncState.Reset(); } catch { }
+            try { WorldSynchronizationController.Reset(); } catch { }
+            try { WorldPartySynchronizer.Clear(); } catch { }
+            try { MpcClientPartyRosterMirror.Clear(); } catch { }
+            try { MpcClientWorldRelationsMirror.Clear(); } catch { }
+            try { MpcClientMapMotion.Clear(); } catch { }
+            try { MpcClientParty.Clear(); } catch { }
+            try { WorldRevisionState.Clear(); } catch { }
+            try
+            {
+                MultiplayerCampaignRebuildLayer.MpcSession.SetRemoteEntities("", "", "");
+            }
+            catch { }
         }
 
         private static void SetStatus(MultiplayerNetworkClient client, string message)

@@ -107,10 +107,41 @@ namespace MultiplayerCampaign
             MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
 
             /*
+             * Drain the bounded inbound TCP message queue on the game thread
+             * in every game state. Restricting this to the main menu or an
+             * already-active save load deadlocks joins started from an
+             * existing campaign: Welcome/WorldBegin/WorldChunk/WorldComplete
+             * cannot be processed, so the transfer can never become active.
+             *
+             * Update processes at most IncomingQueueCapacity messages per
+             * frame, so this remains bounded while allowing TCP backpressure.
+             */
+            MultiplayerNetworkClient networkClient =
+                MultiplayerNetworkClient.Instance;
+            if (networkClient != null)
+            {
+                try
+                {
+                    networkClient.Update();
+                }
+                catch (Exception ex)
+                {
+                    HostConsole.WriteLine(
+                        "[!] Network update failed: " +
+                        ex.Message
+                    );
+                }
+            }
+
+            /*
              * The transferred campaign must survive the old Campaign
              * being closed. This loader therefore advances from the
              * module tick, including while Bannerlord is at the menu.
              */
+            // The transfer receiver has its own idle timeout, independent
+            // of the later campaign-load timeout.
+            MultiplayerWorldTransfer.TickTimeout();
+
             MultiplayerCampaignRebuildLayer
                 .MpcClientCampaignTransfer
                 .Tick(dt);
@@ -447,6 +478,15 @@ namespace MultiplayerCampaign
 
         protected override void OnSubModuleUnloaded()
         {
+            // EndGame can unload this submodule while the host campaign is
+            // being transferred. Keep the network session alive until the
+            // guest campaign has loaded and the player has been bound.
+            if (_loadingTransferredWorld)
+            {
+                base.OnSubModuleUnloaded();
+                return;
+            }
+
             RemotePlayerManager.Clear();
 
             StopHost();
