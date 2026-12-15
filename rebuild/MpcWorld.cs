@@ -2754,7 +2754,7 @@ namespace MultiplayerCampaignRebuildLayer
             if (!MpcClientCampaignTransfer.IsTransferPending)
                 return;
 
-            Record("SANDBOX: SandBoxGameManager.OnLoadFinished entered.");
+            MpcSandboxLoadDiagnostics.Record("SANDBOX: SandBoxGameManager.OnLoadFinished entered.");
             HostConsole.WriteLine(
                 "[LOAD TRACE] SandBoxGameManager.OnLoadFinished entered. Campaign=" +
                 (Campaign.Current != null) +
@@ -2782,7 +2782,7 @@ namespace MultiplayerCampaignRebuildLayer
                 activeState = "state-read-error:" + ex.GetType().Name;
             }
 
-            Record(
+            MpcSandboxLoadDiagnostics.Record(
                 "SANDBOX: OnLoadFinished completed. Campaign=" + (Campaign.Current != null) +
                 ", MainHero=" + (Hero.MainHero != null) + ", MainParty=" + (MobileParty.MainParty != null) +
                 ", ActiveState=" + activeState
@@ -2804,7 +2804,7 @@ namespace MultiplayerCampaignRebuildLayer
                     "[!] [LOAD TRACE] Exception in SandBoxGameManager.OnLoadFinished: " +
                     __exception
                 );
-                Record("SANDBOX: Exception in OnLoadFinished: " + __exception);
+                MpcSandboxLoadDiagnostics.Record("SANDBOX: Exception in OnLoadFinished: " + __exception);
             }
 
             return __exception;
