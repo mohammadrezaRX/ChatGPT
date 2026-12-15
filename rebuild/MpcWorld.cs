@@ -155,8 +155,7 @@ internal static class WorldTransferPacketBuilder
             );
         }
 
-        return
-            (byte[])data.Clone();
+        return data;
     }
 
     public static byte[] BuildComplete()
@@ -295,6 +294,7 @@ public static class MultiplayerWorldTransfer
 
     private static byte[] _worldData;
     private static string _receivingSessionId = "";
+    private static DateTime _receiveStartedUtc = DateTime.MinValue;
 
     public static bool IsReceiving
     {
@@ -372,6 +372,7 @@ public static class MultiplayerWorldTransfer
             _complete = false;
             _worldData = null;
             _receivingSessionId = sessionId;
+            _receiveStartedUtc = DateTime.UtcNow;
         }
 
         MultiplayerWorldSyncState.Begin(length);
@@ -458,6 +459,8 @@ public static class MultiplayerWorldTransfer
 
         string activeSessionId = MultiplayerSessionId.Get();
         string failure = null;
+        long completedLength = 0;
+        DateTime receiveStartedUtc = DateTime.MinValue;
         lock (Sync)
         {
             if (!_receiving || _receiveStream == null)
@@ -488,6 +491,8 @@ public static class MultiplayerWorldTransfer
             }
             else
             {
+                completedLength = _receivedLength;
+                receiveStartedUtc = _receiveStartedUtc;
                 _worldData = _receiveStream.ToArray();
                 _receiveStream.Dispose();
                 _receiveStream = null;
@@ -506,6 +511,20 @@ public static class MultiplayerWorldTransfer
 
         MultiplayerWorldSyncState.Complete();
         WorldSynchronizationController.SetClientWorldReady(true);
+
+        double receiveSeconds = Math.Max(
+            0.001,
+            (DateTime.UtcNow - receiveStartedUtc).TotalSeconds
+        );
+        double receiveMiB = completedLength / (1024.0 * 1024.0);
+        double receiveRate = receiveMiB / receiveSeconds;
+
+        HostConsole.WriteLine(
+            "[TRANSFER PERF] Guest received and assembled " +
+            receiveMiB.ToString("F1") + " MiB in " +
+            receiveSeconds.ToString("F2") + " s (" +
+            receiveRate.ToString("F1") + " MiB/s)."
+        );
         HostConsole.WriteLine("[+] Authoritative host campaign received and verified for this session.");
     }
 
@@ -589,6 +608,7 @@ public static class MultiplayerWorldTransfer
             _receiving = false;
             _complete = false;
             _receivingSessionId = "";
+            _receiveStartedUtc = DateTime.MinValue;
         }
 
         MultiplayerWorldSyncState.Reset();
@@ -1080,10 +1100,12 @@ internal static class WorldTransferValidator
 
 internal static class WorldTransferHostService
 {
+    // 256 KiB keeps packet overhead low while staying well below the
+    // 4 MiB protocol packet limit and the client's 32-packet receive queue.
     private const int ChunkSize =
-        48 * 1024;
+        256 * 1024;
 
-    public static async Task<bool> SendData(
+    public static bool SendData(
         HostClientConnection client,
         byte[] world)
     {
@@ -1106,6 +1128,7 @@ internal static class WorldTransferHostService
         if (!beginSent)
             throw new IOException("The guest connection closed before the campaign transfer could begin.");
 
+        DateTime sendStartedUtc = DateTime.UtcNow;
         int offset = 0;
         int chunkIndex = 0;
         while (offset < world.Length)
@@ -1128,7 +1151,6 @@ internal static class WorldTransferHostService
 
             offset += count;
             chunkIndex++;
-            await Task.Yield();
         }
 
         if (!client.IsConnected)
@@ -1143,9 +1165,21 @@ internal static class WorldTransferHostService
             throw new IOException("TCP send failed while sending the campaign completion packet.");
         }
 
+        double sendSeconds = Math.Max(
+            0.001,
+            (DateTime.UtcNow - sendStartedUtc).TotalSeconds
+        );
+        double sendMiB = offset / (1024.0 * 1024.0);
+
+        HostConsole.WriteLine(
+            "[TRANSFER PERF] Host wrote " + sendMiB.ToString("F1") +
+            " MiB in " + sendSeconds.ToString("F2") +
+            " s (" + (sendMiB / sendSeconds).ToString("F1") +
+            " MiB/s; " + chunkIndex + " chunks)."
+        );
         HostConsole.WriteLine(
             "[*] Campaign bytes written to TCP stream: " + offset +
-            "/" + world.Length + " (" + chunkIndex + " chunks). Waiting for client receipt acknowledgement..."
+            "/" + world.Length + ". Waiting for client receipt acknowledgement..."
         );
 
         return true;
@@ -1676,6 +1710,8 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static readonly object Sync = new object();
         private static string _saveName;
+        private static string _savePath;
+        private static DateTime _lastFallbackPathSearchUtc = DateTime.MinValue;
         private static HostClientConnection _client;
         private static Action<string> _onError;
         private static DateTime _startedUtc;
@@ -1710,6 +1746,8 @@ namespace MultiplayerCampaignRebuildLayer
                 _client = client;
                 _onError = onError;
                 _saveName = saveName;
+                _savePath = null;
+                _lastFallbackPathSearchUtc = DateTime.MinValue;
                 _startedUtc = DateTime.UtcNow;
                 _callbackCompleted = false;
                 _callbackFailed = false;
@@ -1719,6 +1757,12 @@ namespace MultiplayerCampaignRebuildLayer
             try
             {
                 string savePath = BuildSavePath(saveName);
+                lock (Sync)
+                {
+                    if (_active && string.Equals(_saveName, saveName, StringComparison.Ordinal))
+                        _savePath = savePath;
+                }
+
                 string directory = Path.GetDirectoryName(savePath);
                 if (string.IsNullOrWhiteSpace(directory))
                     throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
@@ -1763,6 +1807,8 @@ namespace MultiplayerCampaignRebuildLayer
             bool callbackFailed;
             string callbackError;
             string saveName;
+            string savePath;
+            DateTime lastFallbackPathSearchUtc;
 
             lock (Sync)
             {
@@ -1774,6 +1820,8 @@ namespace MultiplayerCampaignRebuildLayer
                 callbackFailed = _callbackFailed;
                 callbackError = _callbackError;
                 saveName = _saveName;
+                savePath = _savePath;
+                lastFallbackPathSearchUtc = _lastFallbackPathSearchUtc;
             }
 
             if (string.IsNullOrWhiteSpace(saveName))
@@ -1781,8 +1829,6 @@ namespace MultiplayerCampaignRebuildLayer
                 FinishWithError("The host campaign save transaction lost its unique save name.");
                 return;
             }
-
-            string savePath = MpcSaveFilePath.FindExistingPath(saveName) ?? BuildSavePath(saveName);
 
             if (client == null || !client.IsConnected)
             {
@@ -1808,6 +1854,32 @@ namespace MultiplayerCampaignRebuildLayer
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(savePath))
+                savePath = BuildSavePath(saveName);
+
+            // The common case is a direct file hit. Only perform the recursive
+            // fallback search after the save callback, at most once every 2 s.
+            if (!File.Exists(savePath))
+            {
+                DateTime now = DateTime.UtcNow;
+                if ((now - lastFallbackPathSearchUtc).TotalSeconds < 2.0)
+                    return;
+
+                lock (Sync)
+                    _lastFallbackPathSearchUtc = now;
+
+                string discoveredPath = MpcSaveFilePath.FindExistingPath(saveName);
+                if (string.IsNullOrWhiteSpace(discoveredPath))
+                    return;
+
+                savePath = discoveredPath;
+                lock (Sync)
+                {
+                    if (_active && string.Equals(_saveName, saveName, StringComparison.Ordinal))
+                        _savePath = discoveredPath;
+                }
+            }
+
             try
             {
                 if (!File.Exists(savePath))
@@ -1822,6 +1894,15 @@ namespace MultiplayerCampaignRebuildLayer
                 if (bytes == null || bytes.Length == 0)
                     return;
 
+                double saveSeconds = Math.Max(
+                    0.001,
+                    (DateTime.UtcNow - _startedUtc).TotalSeconds
+                );
+                HostConsole.WriteLine(
+                    "[TRANSFER PERF] Host campaign save became available and was read in " +
+                    saveSeconds.ToString("F2") + " s (" +
+                    (bytes.Length / (1024.0 * 1024.0)).ToString("F1") + " MiB)."
+                );
                 HostConsole.WriteLine(
                     "[*] Host campaign save ready (" +
                     bytes.Length.ToString() +
@@ -1835,6 +1916,8 @@ namespace MultiplayerCampaignRebuildLayer
                     _onError = null;
                     _callbackCompleted = false;
                     _saveName = null;
+                    _savePath = null;
+                    _lastFallbackPathSearchUtc = DateTime.MinValue;
                 }
 
                 // Keep the unique save file: Bannerlord may retain it as the active save target.
@@ -1857,9 +1940,20 @@ namespace MultiplayerCampaignRebuildLayer
             try
             {
                 string sessionId = MultiplayerSessionId.Get();
-                string expectedHash = WorldTransferPacketBuilder.ComputeSha256(bytes);
 
-                bool streamWritten = await WorldTransferHostService.SendData(client, bytes);
+                DateTime hashStartedUtc = DateTime.UtcNow;
+                string expectedHash = await Task.Run(
+                    () => WorldTransferPacketBuilder.ComputeSha256(bytes)
+                ).ConfigureAwait(false);
+                double hashSeconds = (DateTime.UtcNow - hashStartedUtc).TotalSeconds;
+                HostConsole.WriteLine(
+                    "[TRANSFER PERF] Host save SHA-256 completed in " +
+                    hashSeconds.ToString("F2") + " s."
+                );
+
+                bool streamWritten = await Task.Run(
+                    () => WorldTransferHostService.SendData(client, bytes)
+                ).ConfigureAwait(false);
                 if (!streamWritten)
                     throw new IOException("The campaign data could not be written to the guest TCP stream.");
 
