@@ -364,9 +364,9 @@ namespace MultiplayerCampaign
             // The profile is now locally selected. Host-save character binding is a separate next step.
             LocalPlayerState.SetDisplayName(character);
             PlayerName = character;
-            StatusText = "LOADING LOCAL MCC...";
+            StatusText = "CONNECTING TO HOST...";
             if (!MultiplayerSessionStartup.StartClient(IpAddress.Trim()))
-                StatusText = "MCC LOAD FAILED";
+                StatusText = "COULD NOT START HOST CONNECTION";
         }
 
         private static string GetSlotLabel(int slot)
@@ -756,19 +756,95 @@ internal static class MpcNativeCharacterCreationFix
                     typeof(SandBoxGameManager),
                     "LaunchSandboxCharacterCreation"
                 );
-                if (launch == null)
-                    throw new MissingMethodException("Sandbox character-creation entry point was not found.");
 
-                // Bannerlord's native character creator is campaign-behavior driven.
-                // Keep its temporary Sandbox context, but replace the normal intro-video/story route
-                // with the character-creation state before a frame of the intro is shown.
-                launch.Invoke(__instance, null);
-                HostConsole.WriteLine("[*] Opened native Character Creator directly; skipped campaign intro/story presentation.");
+                if (launch != null)
+                {
+                    try
+                    {
+                        launch.Invoke(__instance, null);
+                        HostConsole.WriteLine("[*] Opened native Character Creator directly; skipped campaign intro/story presentation.");
+                        return;
+                    }
+                    catch (Exception launchError)
+                    {
+                        HostConsole.WriteLine(
+                            "[!] Direct Sandbox character-creator launch failed; trying the native state fallback: " +
+                            launchError
+                        );
+                    }
+                }
+
+                OpenCharacterCreationStateFallback();
+                HostConsole.WriteLine("[*] Opened native Character Creator through the game-state fallback.");
             }
             catch (Exception ex)
             {
-                HostConsole.WriteLine("[!] Could not jump directly to native Character Creator: " + ex);
+                HostConsole.WriteLine("[!] Could not open native Character Creator:" + Environment.NewLine + ex);
+                MpcNativeCharacterCreationFix.MarkProfileSaveFailed(
+                    "COULD NOT OPEN CHARACTER CREATOR: " + ex.GetBaseException().Message
+                );
             }
+        }
+
+        private static void OpenCharacterCreationStateFallback()
+        {
+            Game game = Game.Current;
+            GameStateManager manager = game != null ? game.GameStateManager : null;
+            if (manager == null)
+                throw new InvalidOperationException("The temporary Sandbox GameStateManager is not ready.");
+
+            Type stateType = MpcNativeCharacterCreationFix.FindCharacterCreationStateType();
+            if (stateType == null)
+                throw new TypeLoadException("Bannerlord's CharacterCreationState type was not found.");
+
+            MethodInfo createState = null;
+            MethodInfo[] methods = manager.GetType().GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+            );
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo candidate = methods[i];
+                if (candidate == null || candidate.Name != "CreateState" ||
+                    !candidate.IsGenericMethodDefinition ||
+                    candidate.GetGenericArguments().Length != 1 ||
+                    candidate.GetParameters().Length != 0)
+                    continue;
+
+                createState = candidate;
+                break;
+            }
+
+            if (createState == null)
+                throw new MissingMethodException("GameStateManager.CreateState<T>() was not found.");
+
+            object state = createState.MakeGenericMethod(stateType).Invoke(manager, null);
+            if (state == null)
+                throw new InvalidOperationException("CharacterCreationState could not be created.");
+
+            MethodInfo cleanAndPush = null;
+            MethodInfo[] managerMethods = manager.GetType().GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+            );
+            for (int i = 0; i < managerMethods.Length; i++)
+            {
+                MethodInfo candidate = managerMethods[i];
+                if (candidate == null || candidate.Name != "CleanAndPushState")
+                    continue;
+
+                ParameterInfo[] parameters = candidate.GetParameters();
+                if (parameters.Length == 2 &&
+                    parameters[1].ParameterType == typeof(int) &&
+                    parameters[0].ParameterType.IsAssignableFrom(stateType))
+                {
+                    cleanAndPush = candidate;
+                    break;
+                }
+            }
+
+            if (cleanAndPush == null)
+                throw new MissingMethodException("GameStateManager.CleanAndPushState was not found.");
+
+            cleanAndPush.Invoke(manager, new object[] { state, 0 });
         }
     }
 
