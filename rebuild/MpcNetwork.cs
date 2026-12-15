@@ -8803,6 +8803,8 @@ namespace MultiplayerCampaign
             HandshakeState
                 .SetWelcome(assignedId);
 
+            MultiplayerWorldTransfer.ArmForIncomingTransfer();
+
             if (string.IsNullOrWhiteSpace(remoteHostPartyId))
             {
                 _vm?.SetStatus("HOST DID NOT PROVIDE ITS CAMPAIGN PARTY ID");
