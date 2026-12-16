@@ -113,6 +113,15 @@ internal static class HostConsole
             return;
         }
 
+        // Persist all MPC diagnostic messages while a guest campaign load is in progress.
+        try
+        {
+            MultiplayerCampaignRebuildLayer.MpcSandboxLoadDiagnostics.Record(message);
+        }
+        catch
+        {
+        }
+
         lock (Sync)
         {
             try
@@ -5344,6 +5353,18 @@ namespace MultiplayerCampaign
                 Slots[slot] = previous;
                 SelectedSlot = previousSelected;
                 return false;
+            }
+        }
+
+        public static string GetSelectedCharacterData()
+        {
+            EnsureLoaded();
+            lock (Sync)
+            {
+                return SelectedSlot >= 0 && SelectedSlot < SlotCount &&
+                    Slots[SelectedSlot] != null &&
+                    !string.IsNullOrWhiteSpace(Slots[SelectedSlot].CharacterData)
+                    ? Slots[SelectedSlot].CharacterData : null;
             }
         }
 

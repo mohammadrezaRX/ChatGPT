@@ -176,6 +176,80 @@ internal static class WorldTransferPacketBuilder
                 }
             );
     }
+
+    public static string ComputeSha256(byte[] data)
+    {
+        if (data == null)
+            throw new ArgumentNullException("data");
+
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(data);
+            return BitConverter.ToString(hash).Replace("-", "");
+        }
+    }
+
+    public static byte[] BuildReceiptAck(byte[] data)
+    {
+        if (data == null)
+            throw new ArgumentNullException("data");
+
+        string hash = ComputeSha256(data);
+        return NetworkProtocol.CreatePayload(writer =>
+        {
+            writer.Write(MultiplayerSessionId.Get());
+            writer.Write((long)data.LongLength);
+            writer.Write(hash);
+        });
+    }
+
+    public static bool ValidateReceiptAck(
+        byte[] payload,
+        string expectedSessionId,
+        long expectedLength,
+        string expectedHash,
+        out string error)
+    {
+        error = null;
+        try
+        {
+            using (MemoryStream stream = new MemoryStream(payload ?? Array.Empty<byte>()))
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
+            {
+                string sessionId = reader.ReadString();
+                long length = reader.ReadInt64();
+                string hash = reader.ReadString();
+
+                if (stream.Position != stream.Length)
+                    throw new InvalidDataException("Unexpected data in the client receipt acknowledgement.");
+
+                if (!string.Equals(sessionId, expectedSessionId, StringComparison.Ordinal))
+                {
+                    error = "The client receipt belongs to a different world session.";
+                    return false;
+                }
+
+                if (length != expectedLength)
+                {
+                    error = "The client acknowledged " + length + " bytes; expected " + expectedLength + ".";
+                    return false;
+                }
+
+                if (!string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "The client received campaign data, but its SHA-256 checksum does not match the host save.";
+                    return false;
+                }
+
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            error = "Invalid client receipt acknowledgement: " + ex.Message;
+            return false;
+        }
+    }
 }
 
 
@@ -442,27 +516,18 @@ public static class MultiplayerWorldTransfer
      * ========================================================
      */
 
-    public static void FinishClientLoad()
+    public static byte[] FinishClientLoad()
     {
         byte[] world;
 
         lock (Sync)
         {
-            if (
-                !_complete ||
-                _worldData == null)
-            {
-                return;
-            }
+            if (!_complete || _worldData == null)
+                return null;
 
-            world =
-                _worldData;
-
-            _worldData =
-                null;
-
-            _complete =
-                false;
+            world = _worldData;
+            _worldData = null;
+            _complete = false;
         }
 
         /*
@@ -483,9 +548,14 @@ public static class MultiplayerWorldTransfer
                 partyId))
         {
             HostConsole.WriteLine(
-                "[!] The received host campaign could not be loaded."
+                "[!] The received host campaign could not be loaded; no receipt acknowledgement will be sent."
             );
+            return null;
         }
+
+        // Acknowledge only after the complete byte stream was verified,
+        // written to the guest save slot, and registered by Bannerlord.
+        return WorldTransferPacketBuilder.BuildReceiptAck(world);
     }
 
 
@@ -1013,59 +1083,72 @@ internal static class WorldTransferHostService
     private const int ChunkSize =
         48 * 1024;
 
-    public static async Task SendData(
+    public static async Task<bool> SendData(
         HostClientConnection client,
         byte[] world)
     {
         if (client == null || !client.IsConnected)
-            return;
+            throw new IOException("The guest TCP connection is not active.");
 
         if (world == null || world.Length == 0)
-        {
-            client.SendError("The host campaign save is empty.");
-            return;
-        }
+            throw new InvalidDataException("The host campaign save is empty.");
 
         if (!WorldTransferValidator.IsValidLength(world.LongLength))
-        {
-            client.SendError("The host campaign save exceeds the LAN transfer limit.");
-            return;
-        }
+            throw new InvalidDataException("The host campaign save exceeds the LAN transfer limit.");
 
-        client.Send(
+        bool beginSent = client.Send(
             new NetworkMessageData(
                 NetworkPacketType.WorldBegin,
                 WorldTransferPacketBuilder.BuildBegin(world.LongLength)
             )
         );
 
+        if (!beginSent)
+            throw new IOException("The guest connection closed before the campaign transfer could begin.");
+
         int offset = 0;
-        while (offset < world.Length && client.IsConnected)
+        int chunkIndex = 0;
+        while (offset < world.Length)
         {
+            if (!client.IsConnected)
+                throw new IOException("The guest disconnected after " + offset + " of " + world.Length + " bytes.");
+
             int count = Math.Min(ChunkSize, world.Length - offset);
             byte[] chunk = new byte[count];
             Buffer.BlockCopy(world, offset, chunk, 0, count);
 
-            client.Send(
+            if (!client.Send(
                 new NetworkMessageData(
                     NetworkPacketType.WorldChunk,
                     WorldTransferPacketBuilder.BuildChunk(chunk)
-                )
-            );
+                )))
+            {
+                throw new IOException("TCP send failed at byte " + offset + " of " + world.Length + ".");
+            }
 
             offset += count;
+            chunkIndex++;
             await Task.Yield();
         }
 
-        if (client.IsConnected && offset == world.Length)
+        if (!client.IsConnected)
+            throw new IOException("The guest disconnected before the campaign completion packet.");
+
+        if (!client.Send(
+            new NetworkMessageData(
+                NetworkPacketType.WorldComplete,
+                WorldTransferPacketBuilder.BuildComplete()
+            )))
         {
-            client.Send(
-                new NetworkMessageData(
-                    NetworkPacketType.WorldComplete,
-                    WorldTransferPacketBuilder.BuildComplete()
-                )
-            );
+            throw new IOException("TCP send failed while sending the campaign completion packet.");
         }
+
+        HostConsole.WriteLine(
+            "[*] Campaign bytes written to TCP stream: " + offset +
+            "/" + world.Length + " (" + chunkIndex + " chunks). Waiting for client receipt acknowledgement..."
+        );
+
+        return true;
     }
 
     
@@ -1449,11 +1532,150 @@ namespace MultiplayerCampaignRebuildLayer
 
 namespace MultiplayerCampaignRebuildLayer
 {
+    internal static class MpcSaveFilePath
+    {
+        private static string GetSaveRoot()
+        {
+            // FilePaths.SavePath can resolve to the Native subfolder itself.
+            // Normalize it to the Game Saves root before searching child folders.
+            try
+            {
+                string resolved = FilePaths.SavePath.Path;
+                if (!string.IsNullOrWhiteSpace(resolved))
+                {
+                    string fullPath = Path.GetFullPath(resolved);
+                    string leaf = Path.GetFileName(
+                        fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    );
+                    if (string.Equals(leaf, "Native", StringComparison.OrdinalIgnoreCase))
+                    {
+                        DirectoryInfo parent = Directory.GetParent(fullPath);
+                        if (parent != null)
+                            return parent.FullName;
+                    }
+
+                    return fullPath;
+                }
+            }
+            catch
+            {
+            }
+
+            string personal = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
+            if (string.IsNullOrWhiteSpace(personal))
+                throw new InvalidOperationException("Bannerlord's save directory could not be resolved.");
+
+            return Path.Combine(personal, "Mount and Blade II Bannerlord", "Game Saves");
+        }
+
+        public static string BuildPath(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                throw new ArgumentException("A save name is required.", "saveName");
+
+            string root = GetSaveRoot();
+            string directory = ResolveWriteDirectory(root);
+            Directory.CreateDirectory(directory);
+            return Path.Combine(directory, saveName + ".sav");
+        }
+
+        public static string FindExistingPath(string saveName)
+        {
+            if (string.IsNullOrWhiteSpace(saveName))
+                return null;
+
+            string root = GetSaveRoot();
+            if (!Directory.Exists(root))
+                return null;
+
+            string fileName = saveName + ".sav";
+            string nativePath = Path.Combine(root, "Native", fileName);
+            if (File.Exists(nativePath))
+                return nativePath;
+
+            string rootPath = Path.Combine(root, fileName);
+            if (File.Exists(rootPath))
+                return rootPath;
+
+            try
+            {
+                string[] matches = Directory.GetFiles(root, fileName, SearchOption.AllDirectories);
+                if (matches.Length == 1)
+                    return matches[0];
+
+                string latestPath = null;
+                DateTime latestWrite = DateTime.MinValue;
+                for (int i = 0; i < matches.Length; i++)
+                {
+                    DateTime writeTime = File.GetLastWriteTimeUtc(matches[i]);
+                    if (writeTime > latestWrite)
+                    {
+                        latestWrite = writeTime;
+                        latestPath = matches[i];
+                    }
+                }
+
+                return latestPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ResolveWriteDirectory(string root)
+        {
+            string nativeDirectory = Path.Combine(root, "Native");
+            if (Directory.Exists(nativeDirectory))
+            {
+                try
+                {
+                    if (Directory.GetFiles(nativeDirectory, "*.sav", SearchOption.TopDirectoryOnly).Length > 0)
+                        return nativeDirectory;
+                }
+                catch
+                {
+                }
+            }
+
+            if (Directory.Exists(root))
+            {
+                try
+                {
+                    if (Directory.GetFiles(root, "*.sav", SearchOption.TopDirectoryOnly).Length > 0)
+                        return root;
+
+                    string[] saves = Directory.GetFiles(root, "*.sav", SearchOption.AllDirectories);
+                    string latestDirectory = null;
+                    DateTime latestWrite = DateTime.MinValue;
+                    for (int i = 0; i < saves.Length; i++)
+                    {
+                        DateTime writeTime = File.GetLastWriteTimeUtc(saves[i]);
+                        if (writeTime > latestWrite)
+                        {
+                            latestWrite = writeTime;
+                            latestDirectory = Path.GetDirectoryName(saves[i]);
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(latestDirectory))
+                        return latestDirectory;
+                }
+                catch
+                {
+                }
+            }
+
+            return nativeDirectory;
+        }
+    }
+
     internal static class MpcHostCampaignSaveTransfer
     {
-        private const string SaveName = "mcc_lan_host_transfer";
+        private const string SaveNamePrefix = "mcc_h_";
 
         private static readonly object Sync = new object();
+        private static string _saveName;
         private static HostClientConnection _client;
         private static Action<string> _onError;
         private static DateTime _startedUtc;
@@ -1462,17 +1684,9 @@ namespace MultiplayerCampaignRebuildLayer
         private static bool _callbackFailed;
         private static string _callbackError;
 
-        private static string SavePath
+        private static string BuildSavePath(string saveName)
         {
-            get
-            {
-                return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                    "Mount and Blade II Bannerlord",
-                    "Game Saves",
-                    SaveName + ".sav"
-                );
-            }
+            return MpcSaveFilePath.BuildPath(saveName);
         }
 
         public static void Begin(
@@ -1481,6 +1695,8 @@ namespace MultiplayerCampaignRebuildLayer
         {
             if (client == null || !client.IsConnected)
                 return;
+
+            string saveName = SaveNamePrefix + Guid.NewGuid().ToString("N");
 
             lock (Sync)
             {
@@ -1493,6 +1709,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _active = true;
                 _client = client;
                 _onError = onError;
+                _saveName = saveName;
                 _startedUtc = DateTime.UtcNow;
                 _callbackCompleted = false;
                 _callbackFailed = false;
@@ -1501,29 +1718,27 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                string directory = Path.GetDirectoryName(SavePath);
+                string savePath = BuildSavePath(saveName);
+                string directory = Path.GetDirectoryName(savePath);
                 if (string.IsNullOrWhiteSpace(directory))
                     throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                 Directory.CreateDirectory(directory);
-
-                if (File.Exists(SavePath))
-                {
-                    File.Delete(SavePath);
-                    if (File.Exists(SavePath))
-                        throw new IOException("The previous host transfer save could not be removed.");
-                }
 
                 _startedUtc = DateTime.UtcNow;
                 CampaignEventDispatcher.Instance.OnBeforeSave();
 
                 MBSaveLoad.SaveAsCurrentGame(
                     Campaign.Current.SaveHandler.GetSaveMetaData(),
-                    SaveName,
+                    saveName,
                     result =>
                     {
                         lock (Sync)
                         {
+                            if (!_active ||
+                                !string.Equals(_saveName, saveName, StringComparison.Ordinal))
+                                return;
+
                             _callbackCompleted = true;
                             _callbackFailed = (int)result.Item1 != 0;
                             _callbackError = result.Item2;
@@ -1547,6 +1762,7 @@ namespace MultiplayerCampaignRebuildLayer
             bool callbackCompleted;
             bool callbackFailed;
             string callbackError;
+            string saveName;
 
             lock (Sync)
             {
@@ -1557,7 +1773,16 @@ namespace MultiplayerCampaignRebuildLayer
                 callbackCompleted = _callbackCompleted;
                 callbackFailed = _callbackFailed;
                 callbackError = _callbackError;
+                saveName = _saveName;
             }
+
+            if (string.IsNullOrWhiteSpace(saveName))
+            {
+                FinishWithError("The host campaign save transaction lost its unique save name.");
+                return;
+            }
+
+            string savePath = MpcSaveFilePath.FindExistingPath(saveName) ?? BuildSavePath(saveName);
 
             if (client == null || !client.IsConnected)
             {
@@ -1585,15 +1810,15 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                if (!File.Exists(SavePath))
+                if (!File.Exists(savePath))
                     return;
 
-                FileInfo info = new FileInfo(SavePath);
+                FileInfo info = new FileInfo(savePath);
                 if (info.Length <= 0 ||
                     info.LastWriteTimeUtc < _startedUtc.AddSeconds(-1))
                     return;
 
-                byte[] bytes = File.ReadAllBytes(SavePath);
+                byte[] bytes = File.ReadAllBytes(savePath);
                 if (bytes == null || bytes.Length == 0)
                     return;
 
@@ -1609,8 +1834,10 @@ namespace MultiplayerCampaignRebuildLayer
                     _client = null;
                     _onError = null;
                     _callbackCompleted = false;
+                    _saveName = null;
                 }
 
+                // Keep the unique save file: Bannerlord may retain it as the active save target.
                 _ = SendToGuestAsync(client, bytes);
             }
             catch (IOException)
@@ -1629,15 +1856,50 @@ namespace MultiplayerCampaignRebuildLayer
         {
             try
             {
-                await WorldTransferHostService.SendData(client, bytes);
-                HostConsole.WriteLine("[*] Authoritative host campaign sent to guest.");
+                string sessionId = MultiplayerSessionId.Get();
+                string expectedHash = WorldTransferPacketBuilder.ComputeSha256(bytes);
+
+                bool streamWritten = await WorldTransferHostService.SendData(client, bytes);
+                if (!streamWritten)
+                    throw new IOException("The campaign data could not be written to the guest TCP stream.");
+
+                Task<byte[]> acknowledgementTask = client.CampaignTransferAck;
+                Task timeoutTask = Task.Delay(TimeSpan.FromSeconds(45));
+                Task completedTask = await Task.WhenAny(
+                    (Task)acknowledgementTask,
+                    timeoutTask
+                );
+
+                if (!object.ReferenceEquals(completedTask, acknowledgementTask))
+                    throw new TimeoutException("No client receipt acknowledgement arrived within 45 seconds.");
+
+                byte[] acknowledgement = await acknowledgementTask;
+                string validationError;
+                if (!WorldTransferPacketBuilder.ValidateReceiptAck(
+                    acknowledgement,
+                    sessionId,
+                    bytes.LongLength,
+                    expectedHash,
+                    out validationError))
+                {
+                    throw new InvalidDataException(validationError ?? "The client receipt acknowledgement was invalid.");
+                }
+
+                HostConsole.WriteLine(
+                    "[+] Client confirmed the complete campaign transfer (" +
+                    bytes.Length + " bytes); SHA-256 matches the host save."
+                );
             }
             catch (Exception ex)
             {
+                HostConsole.WriteLine(
+                    "[!] Campaign data was sent, but client receipt was not confirmed: " + ex.Message
+                );
+
                 try
                 {
-                    client.SendError("Campaign transfer failed: " + ex.Message);
-                    client.Close();
+                    if (client != null && client.IsConnected)
+                        client.SendError("Campaign receipt was not confirmed: " + ex.Message);
                 }
                 catch
                 {
@@ -1658,6 +1920,7 @@ namespace MultiplayerCampaignRebuildLayer
                 _client = null;
                 callback = _onError;
                 _onError = null;
+                _saveName = null;
             }
 
             HostConsole.WriteLine("[!] " + message);
@@ -1670,13 +1933,15 @@ namespace MultiplayerCampaignRebuildLayer
         private enum LoadPhase
         {
             Idle,
+            EndingCampaign,
             WaitingForMenu,
             WaitingForCampaign,
             BindingPlayer
         }
 
-        private const string ClientSaveName = "mcc_lan_guest";
+        private const string ClientSaveNamePrefix = "mcc_g_";
         private static readonly object Sync = new object();
+        private static string _clientSaveName;
         private static LoadPhase _phase;
         private static DateTime _phaseStartedUtc;
         private static float _menuStableSeconds;
@@ -1684,18 +1949,54 @@ namespace MultiplayerCampaignRebuildLayer
         private static string _clanId;
         private static string _partyId;
         private static string _lastError;
+        private static bool _endGameRequested;
+        private static Game _sourceGame;
+        private static bool _transferredClientSessionActive;
+        private static DateTime _campaignLoadStartedUtc;
+        private static float _returnedToMenuStableSeconds;
+        private static bool _returnedToMenuReported;
 
-        private static string SavePath
+        internal static bool IsTransferPending
         {
             get
             {
-                return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Personal),
-                    "Mount and Blade II Bannerlord",
-                    "Game Saves",
-                    ClientSaveName + ".sav"
-                );
+                lock (Sync)
+                    return _phase != LoadPhase.Idle;
             }
+        }
+
+        public static bool ShouldPreserveConnectionOnGameEnd(Game game)
+        {
+            lock (Sync)
+            {
+                bool isSourceGame = _sourceGame != null && ReferenceEquals(_sourceGame, game);
+                return _phase != LoadPhase.Idle || isSourceGame;
+            }
+        }
+
+        public static bool ShouldPreserveConnectionOnSubModuleUnload()
+        {
+            lock (Sync)
+            {
+                // The module can unload while Bannerlord swaps the source Game
+                // for the newly loaded host campaign. The transfer phase may
+                // already be complete, but the multiplayer TCP session is live.
+                return _phase != LoadPhase.Idle || _transferredClientSessionActive;
+            }
+        }
+
+        public static void MarkTransferredSessionEnded()
+        {
+            lock (Sync)
+            {
+                _transferredClientSessionActive = false;
+                _sourceGame = null;
+            }
+        }
+
+        private static string BuildSavePath(string saveName)
+        {
+            return MpcSaveFilePath.BuildPath(saveName);
         }
 
         public static bool BeginLoad(
@@ -1713,62 +2014,65 @@ namespace MultiplayerCampaignRebuildLayer
                 return false;
             }
 
+            string clientSaveName = ClientSaveNamePrefix + Guid.NewGuid().ToString("N");
+
             lock (Sync)
             {
                 if (_phase != LoadPhase.Idle)
                     return false;
 
+                _sourceGame = Game.Current;
+                _transferredClientSessionActive = false;
+
                 try
                 {
-                    string directory = Path.GetDirectoryName(SavePath);
+                    string clientSavePath = BuildSavePath(clientSaveName);
+                    string directory = Path.GetDirectoryName(clientSavePath);
                     if (string.IsNullOrWhiteSpace(directory))
                         throw new InvalidOperationException("The Bannerlord save folder could not be resolved.");
 
                     Directory.CreateDirectory(directory);
-                    File.WriteAllBytes(SavePath, saveBytes);
+                    File.WriteAllBytes(clientSavePath, saveBytes);
 
-                    if (!MBSaveLoad.IsSaveGameFileExists(ClientSaveName))
+                    if (!MBSaveLoad.IsSaveGameFileExists(clientSaveName))
                         throw new InvalidOperationException("Bannerlord did not register the received campaign save.");
 
+                    _clientSaveName = clientSaveName;
                     _heroId = heroId;
                     _clanId = clanId;
                     _partyId = partyId;
                     _lastError = null;
-                    _phase = LoadPhase.WaitingForMenu;
+                    _endGameRequested = false;
+                    _phase = Campaign.Current != null || Game.Current != null
+                        ? LoadPhase.EndingCampaign
+                        : LoadPhase.WaitingForMenu;
                     _phaseStartedUtc = DateTime.UtcNow;
                     _menuStableSeconds = 0f;
+                    _campaignLoadStartedUtc = DateTime.MinValue;
+                    _returnedToMenuStableSeconds = 0f;
+                    _returnedToMenuReported = false;
+                    MpcSandboxLoadDiagnostics.Reset();
+                    MpcSandboxLoadDiagnostics.Record(
+                        "TRANSFER: BeginLoad accepted. SaveBytes=" + saveBytes.Length +
+                        ", Hero=" + heroId + ", Clan=" + clanId + ", Party=" + partyId +
+                        ", InitialPhase=" + _phase
+                    );
 
                     MultiplayerCampaignSubModule.BeginTransferredWorldLoad();
                 }
                 catch (Exception ex)
                 {
                     _lastError = ex.Message;
+                    _sourceGame = null;
                     HostConsole.WriteLine("[!] Could not write the received campaign save: " + ex.Message);
                     return false;
                 }
             }
 
-            try
-            {
-                // Connecting from the main menu is the normal path; there is no
-                // client-local MCC campaign to close before loading the Host save.
-                if (Campaign.Current != null || Game.Current != null)
-                {
-                    HostConsole.WriteLine("[*] Closing the current local game before loading the authoritative host save...");
-                    MBGameManager.EndGame();
-                }
-                else
-                {
-                    HostConsole.WriteLine("[*] Client is at the main menu; loading the authoritative host save directly.");
-                }
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Fail("Could not close the local campaign: " + ex.Message);
-                return false;
-            }
+            HostConsole.WriteLine(
+                "[*] Host campaign received. Scheduling a safe transition to the main menu..."
+            );
+            return true;
         }
 
         public static void Cancel()
@@ -1776,17 +2080,50 @@ namespace MultiplayerCampaignRebuildLayer
             lock (Sync)
             {
                 _phase = LoadPhase.Idle;
+                _sourceGame = null;
+                _transferredClientSessionActive = false;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
                 _lastError = null;
                 _menuStableSeconds = 0f;
+                _clientSaveName = null;
+                _endGameRequested = false;
+                _campaignLoadStartedUtc = DateTime.MinValue;
+                _returnedToMenuStableSeconds = 0f;
+                _returnedToMenuReported = false;
             }
 
             MultiplayerCampaignSubModule.EndTransferredWorldLoad();
         }
 
         public static void Tick(float dt)
+        {
+            try
+            {
+                TickCore(dt);
+            }
+            catch (Exception ex)
+            {
+                // Unexpected transfer exceptions must not escape Bannerlord's application tick.
+                try
+                {
+                    Fail(
+                        "Unexpected client campaign-transfer exception:" +
+                        Environment.NewLine + ex
+                    );
+                }
+                catch (Exception cleanupError)
+                {
+                    HostConsole.WriteLine(
+                        "[!] Transfer failure cleanup also failed:" +
+                        Environment.NewLine + cleanupError
+                    );
+                }
+            }
+        }
+
+        private static void TickCore(float dt)
         {
             LoadPhase phase;
             lock (Sync)
@@ -1800,17 +2137,79 @@ namespace MultiplayerCampaignRebuildLayer
 
             if (networkClient == null || !networkClient.IsConnected)
             {
+                bool endGameWasRequested;
+                lock (Sync)
+                    endGameWasRequested = _endGameRequested;
+
                 Fail("The host disconnected before the campaign transfer finished.");
-                if (Campaign.Current != null)
+                if (!endGameWasRequested &&
+                    (Campaign.Current != null || Game.Current != null))
                 {
                     try { MBGameManager.EndGame(); } catch { }
                 }
                 return;
             }
 
-            if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 120.0)
+            if ((DateTime.UtcNow - _phaseStartedUtc).TotalSeconds > 600.0)
             {
-                Fail("The host campaign did not finish loading within two minutes.");
+                Fail(
+                    "The host campaign did not finish loading within ten minutes (stage: " +
+                    phase.ToString() + ")."
+                );
+                return;
+            }
+
+            if (phase == LoadPhase.EndingCampaign)
+            {
+                bool requestEndGame = false;
+                lock (Sync)
+                {
+                    if (_phase != LoadPhase.EndingCampaign)
+                        return;
+
+                    if (!_endGameRequested)
+                    {
+                        _endGameRequested = true;
+                        requestEndGame = true;
+                    }
+                }
+
+                try
+                {
+                    if (requestEndGame &&
+                        (Game.Current != null || Campaign.Current != null))
+                    {
+                        HostConsole.WriteLine(
+                            "[*] Requesting asynchronous campaign shutdown; waiting for the game manager to finish..."
+                        );
+                        MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBGameManager.EndGame for source campaign.");
+                        MBGameManager.EndGame();
+                        MpcSandboxLoadDiagnostics.Record("TRANSFER: MBGameManager.EndGame returned.");
+                    }
+
+                    if (MpcNativeCharacterCreationFix.IsAtStableMainMenu())
+                    {
+                        lock (Sync)
+                        {
+                            if (_phase == LoadPhase.EndingCampaign)
+                            {
+                                _phase = LoadPhase.WaitingForMenu;
+                                _phaseStartedUtc = DateTime.UtcNow;
+                                _menuStableSeconds = 0f;
+                                _endGameRequested = false;
+                            }
+                        }
+
+                        HostConsole.WriteLine(
+                            "[+] Campaign shutdown completed; main menu is stable."
+                        );
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Fail("Could not close the local campaign safely: " + ex.Message);
+                }
+
                 return;
             }
 
@@ -1828,19 +2227,52 @@ namespace MultiplayerCampaignRebuildLayer
 
                 try
                 {
-                    LoadResult result = MBSaveLoad.LoadSaveGameData(ClientSaveName);
+                    string clientSaveName;
+                    lock (Sync)
+                        clientSaveName = _clientSaveName;
+
+                    if (string.IsNullOrWhiteSpace(clientSaveName))
+                        throw new InvalidOperationException("The received campaign save name is missing.");
+
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBSaveLoad.LoadSaveGameData for " + clientSaveName + ".");
+                    LoadResult result = MBSaveLoad.LoadSaveGameData(clientSaveName);
                     if (result == null || !result.Successful)
                         throw new InvalidOperationException("The transferred host campaign save could not be loaded.");
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: LoadSaveGameData succeeded. ResultType=" + result.GetType().FullName);
 
-                    MBSaveLoad.OnStartGame(result);
+                    // Match the already-working local MCC load path exactly:
+                    // construct the saved-game manager, close the MPC overlay, then
+                    // hand the LoadResult directly to Bannerlord's game-state loader.
+                    // Do not call MBSaveLoad.OnStartGame here: LoadHostCampaign uses
+                    // this same LoadSaveGameData -> SandBoxGameManager -> StartNewGame
+                    // sequence successfully without that extra lifecycle call.
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Constructing SandBoxGameManager.");
+                    SandBoxGameManager sandboxManager = new SandBoxGameManager(result);
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: SandBoxGameManager constructed.");
+
+                    try
+                    {
+                        ScreenManager.PopScreen();
+                        HostConsole.WriteLine("[*] Closed the Multiplayer Campaign screen before starting the host save.");
+                    }
+                    catch (Exception screenError)
+                    {
+                        HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError.Message);
+                    }
+
                     lock (Sync)
                     {
                         _phase = LoadPhase.WaitingForCampaign;
                         _phaseStartedUtc = DateTime.UtcNow;
+                        _campaignLoadStartedUtc = DateTime.UtcNow;
+                        _returnedToMenuStableSeconds = 0f;
+                        _returnedToMenuReported = false;
                     }
 
                     HostConsole.WriteLine("[*] Starting the received host campaign...");
-                    MBGameManager.StartNewGame(new SandBoxGameManager(result));
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: Calling MBGameManager.StartNewGame.");
+                    MBGameManager.StartNewGame(sandboxManager);
+                    MpcSandboxLoadDiagnostics.Record("TRANSFER: MBGameManager.StartNewGame returned.");
                 }
                 catch (Exception ex)
                 {
@@ -1853,6 +2285,33 @@ namespace MultiplayerCampaignRebuildLayer
             if (phase == LoadPhase.WaitingForCampaign ||
                 phase == LoadPhase.BindingPlayer)
             {
+                if (phase == LoadPhase.WaitingForCampaign && Campaign.Current == null)
+                {
+                    bool stableMainMenu = MpcNativeCharacterCreationFix.IsAtStableMainMenu();
+                    bool loadHasHadTimeToStart = _campaignLoadStartedUtc != DateTime.MinValue &&
+                        (DateTime.UtcNow - _campaignLoadStartedUtc).TotalSeconds >= 3.0;
+
+                    if (stableMainMenu && loadHasHadTimeToStart)
+                    {
+                        _returnedToMenuStableSeconds += Math.Max(0f, Math.Min(0.5f, dt));
+                        if (_returnedToMenuStableSeconds >= 1.0f && !_returnedToMenuReported)
+                        {
+                            _returnedToMenuReported = true;
+                            MultiplayerNetworkClient currentClient = MultiplayerNetworkClient.Instance;
+                            HostConsole.WriteLine(
+                                "[!] [LOAD TRACE] Bannerlord returned to the stable Main Menu before Campaign initialization completed. " +
+                                "TCP=" + (currentClient != null && currentClient.IsConnected) +
+                                ", Game=" + (Game.Current == null ? "null" : Game.Current.GetType().Name) +
+                                ", Manager=" + (MBGameManager.Current == null ? "null" : MBGameManager.Current.GetType().Name)
+                            );
+                        }
+                    }
+                    else
+                    {
+                        _returnedToMenuStableSeconds = 0f;
+                    }
+                }
+
                 if (Campaign.Current == null || Hero.MainHero == null ||
                     MobileParty.MainParty == null)
                     return;
@@ -1866,11 +2325,7 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static bool IsAtMainMenu()
         {
-            if (Game.Current != null)
-                return false;
-
-            GameStateManager manager = GameStateManager.Current;
-            return manager != null && manager.ActiveState is InitialState;
+            return MpcNativeCharacterCreationFix.IsAtStableMainMenu();
         }
 
         private static void TryBindGuestHero()
@@ -1886,6 +2341,7 @@ namespace MultiplayerCampaignRebuildLayer
                 partyId = _partyId;
             }
 
+            MpcSandboxLoadDiagnostics.Record("BIND: Looking up guest Hero and Clan.");
             Hero hero = Hero.Find(heroId);
             Clan clan = Clan.FindFirst(c => c != null && c.StringId == clanId);
             MobileParty party = null;
@@ -1938,7 +2394,18 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
+                // A transferred hero can be present in the save while still carrying a non-active state.
+                // Match NativeCoop: activate it before switching the local player-character pointer.
+                MpcSandboxLoadDiagnostics.Record("BIND: Calling ActivateHero for " + hero.StringId + ".");
+                MpcHostPlayerEntityFactory.ActivateHero(hero);
+                MpcSandboxLoadDiagnostics.Record("BIND: ActivateHero returned. Calling ChangePlayerCharacterAction.Apply.");
                 ChangePlayerCharacterAction.Apply(hero);
+                MpcSandboxLoadDiagnostics.Record("BIND: ChangePlayerCharacterAction.Apply returned.");
+
+                // ChangePlayerCharacterAction can adjust the faction during rebinding.
+                // The saved guest clan remains the authoritative identity.
+                if (hero.Clan != clan)
+                    hero.Clan = clan;
 
                 MethodInfo setter = AccessTools.PropertySetter(
                     typeof(Campaign),
@@ -1948,11 +2415,18 @@ namespace MultiplayerCampaignRebuildLayer
                 if (setter != null)
                     setter.Invoke(Campaign.Current, new object[] { clan });
 
+                if (hero.Clan != clan)
+                    throw new InvalidOperationException("The joining Hero was moved out of its saved Clan during binding.");
+
                 if (Hero.MainHero != hero || MobileParty.MainParty != party)
                     throw new InvalidOperationException("Bannerlord did not switch to the joining player's campaign character.");
 
                 hostParty.IsVisible = true;
                 party.IsVisible = true;
+                if (hostParty.Party != null)
+                    hostParty.Party.SetVisualAsDirty();
+                if (party.Party != null)
+                    party.Party.SetVisualAsDirty();
 
                 /*
                  * The host owns the campaign simulation. Keep the guest
@@ -1986,10 +2460,16 @@ namespace MultiplayerCampaignRebuildLayer
 
                 lock (Sync)
                 {
+                    // Transfer is complete, but the guest's multiplayer
+                    // session now belongs to the live campaign, not the loader.
+                    _sourceGame = null;
+                    _transferredClientSessionActive = true;
                     _phase = LoadPhase.Idle;
                     _heroId = "";
                     _clanId = "";
                     _partyId = "";
+                    _clientSaveName = null;
+                    _endGameRequested = false;
                 }
 
                 HostConsole.WriteLine(
@@ -2011,30 +2491,326 @@ namespace MultiplayerCampaignRebuildLayer
 
         private static void Fail(string message)
         {
+            LoadPhase failedPhase;
             lock (Sync)
             {
+                failedPhase = _phase;
                 _phase = LoadPhase.Idle;
+                _sourceGame = null;
+                _transferredClientSessionActive = false;
                 _heroId = "";
                 _clanId = "";
                 _partyId = "";
+                _clientSaveName = null;
+                _endGameRequested = false;
             }
 
-            HostConsole.WriteLine("[!] " + message);
-            CampaignMessageFeed.Show(message);
+            MpcSandboxLoadDiagnostics.Record("TRANSFER: Failed in phase " + failedPhase + ": " + message);
+            HostConsole.WriteLine("[!] Transfer failed in phase " + failedPhase + ": " + message);
+            try
+            {
+                CampaignMessageFeed.Show(message);
+            }
+            catch (Exception feedError)
+            {
+                HostConsole.WriteLine("[!] Could not display transfer failure message: " + feedError);
+            }
 
-            MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+            try
+            {
+                MultiplayerCampaignSubModule.EndTransferredWorldLoad();
+            }
+            catch (Exception stateError)
+            {
+                HostConsole.WriteLine("[!] Could not clear transferred-world state: " + stateError);
+            }
 
             try
             {
                 MultiplayerNetworkClient.Instance.Disconnect();
             }
-            catch
+            catch (Exception disconnectError)
             {
+                HostConsole.WriteLine("[!] Could not disconnect after transfer failure: " + disconnectError);
+            }
+        }
+    }
+
+    // The launcher "Continue" path can fire again when StartNewGame changes
+    // the state stack. During an MPC transfer, mark that auto-continue attempt
+    // as already handled so it cannot start a second, competing save load.
+    [HarmonyPatch]
+    internal static class MpcSuppressNativeContinueDuringTransferPatch
+    {
+        private static MethodBase TargetMethod()
+        {
+            Type viewSubModule = AccessTools.TypeByName("SandBox.View.SandBoxViewSubModule");
+            return viewSubModule == null
+                ? null
+                : AccessTools.Method(viewSubModule, "OnInitialState");
+        }
+
+        private static void Prefix(object __instance)
+        {
+            if (__instance == null || !MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            try
+            {
+                FieldInfo latestSaveLoaded = AccessTools.Field(
+                    __instance.GetType(),
+                    "_latestSaveLoaded"
+                );
+
+                if (latestSaveLoaded == null ||
+                    latestSaveLoaded.FieldType != typeof(bool) ||
+                    (bool)latestSaveLoaded.GetValue(__instance))
+                    return;
+
+                latestSaveLoaded.SetValue(__instance, true);
+                HostConsole.WriteLine(
+                    "[*] Suppressed Sandbox auto-Continue while the Multiplayer Campaign save is loading."
+                );
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] Could not guard Sandbox auto-Continue: " + ex.Message
+                );
             }
         }
     }
 }
 
+
+
+namespace MultiplayerCampaignRebuildLayer
+{
+    // Records the actual native Sandbox loading phase. Save transfer completion
+    // alone does not prove that the engine accepted and initialized the campaign.
+    [HarmonyPatch]
+    internal static class MpcSandboxLoadDiagnostics
+    {
+        private static readonly object Sync = new object();
+        private static string LastTransition = "";
+        private static bool _fileLoggingEnabled;
+
+        private static string TraceFilePath
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Personal),
+                    "Mount and Blade II Bannerlord",
+                    "MPC_LoadTrace.txt"
+                );
+            }
+        }
+
+        internal static void Reset()
+        {
+            lock (Sync)
+            {
+                LastTransition = "";
+                try
+                {
+                    string path = TraceFilePath;
+                    string directory = Path.GetDirectoryName(path);
+                    if (string.IsNullOrWhiteSpace(directory))
+                        throw new InvalidOperationException("The Documents log folder could not be resolved.");
+
+                    Directory.CreateDirectory(directory);
+                    File.WriteAllText(
+                        path,
+                        "MULTIPLAYER CAMPAIGN LOAD TRACE" + Environment.NewLine +
+                        "Started: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + Environment.NewLine +
+                        "Log file: " + path + Environment.NewLine +
+                        "----------------------------------------" + Environment.NewLine,
+                        new UTF8Encoding(false)
+                    );
+                    _fileLoggingEnabled = true;
+                    File.AppendAllText(
+                        path,
+                        "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] [TRACE] Diagnostic file created." + Environment.NewLine,
+                        new UTF8Encoding(false)
+                    );
+                }
+                catch (Exception ex)
+                {
+                    _fileLoggingEnabled = false;
+                    try
+                    {
+                        Debug.Print("[MultiplayerCampaign] [!] Could not create MPC_LoadTrace.txt: " + ex);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static void Record(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+                return;
+
+            lock (Sync)
+            {
+                if (!_fileLoggingEnabled)
+                    return;
+
+                try
+                {
+                    File.AppendAllText(
+                        TraceFilePath,
+                        "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + message + Environment.NewLine,
+                        new UTF8Encoding(false)
+                    );
+                }
+                catch (Exception ex)
+                {
+                    _fileLoggingEnabled = false;
+                    try
+                    {
+                        Debug.Print("[MultiplayerCampaign] [!] MPC load trace file write failed: " + ex);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(SandBoxGameManager), "DoLoadingForGameManager");
+        }
+
+        private static void Prefix(object[] __args)
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            string step = __args != null && __args.Length > 0
+                ? Convert.ToString(__args[0])
+                : "<unknown>";
+
+            lock (Sync)
+            {
+                if (string.Equals(LastTransition, "ENTER:" + step, StringComparison.Ordinal))
+                    return;
+
+                LastTransition = "ENTER:" + step;
+            }
+
+            HostConsole.WriteLine("[LOAD TRACE] Sandbox loading entered: " + step);
+            Record("SANDBOX: Entered loading step: " + step);
+        }
+
+        private static void Postfix(object[] __args)
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            string step = __args != null && __args.Length > 0
+                ? Convert.ToString(__args[0])
+                : "<unknown>";
+            string next = __args != null && __args.Length > 1
+                ? Convert.ToString(__args[1])
+                : "<unknown>";
+            string transition = step + " -> " + next;
+
+            lock (Sync)
+            {
+                if (string.Equals(LastTransition, transition, StringComparison.Ordinal))
+                    return;
+
+                LastTransition = transition;
+            }
+
+            HostConsole.WriteLine("[LOAD TRACE] Sandbox loading transition: " + transition);
+            Record("SANDBOX: Transition: " + transition);
+        }
+
+        private static Exception Finalizer(Exception __exception, object[] __args)
+        {
+            if (__exception != null && MpcClientCampaignTransfer.IsTransferPending)
+            {
+                string step = __args != null && __args.Length > 0
+                    ? Convert.ToString(__args[0])
+                    : "<unknown>";
+                HostConsole.WriteLine(
+                    "[!] [LOAD TRACE] Exception in Sandbox loading step " +
+                    step + ": " + __exception
+                );
+                Record("SANDBOX: Exception in loading step " + step + ": " + __exception);
+            }
+
+            return __exception;
+        }
+    }
+
+    [HarmonyPatch(typeof(SandBoxGameManager), "OnLoadFinished")]
+    internal static class MpcSandboxLoadFinishedDiagnostics
+    {
+        private static void Prefix()
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            MpcSandboxLoadDiagnostics.Record("SANDBOX: SandBoxGameManager.OnLoadFinished entered.");
+            HostConsole.WriteLine(
+                "[LOAD TRACE] SandBoxGameManager.OnLoadFinished entered. Campaign=" +
+                (Campaign.Current != null) +
+                ", MainHero=" + (Hero.MainHero != null) +
+                ", MainParty=" + (MobileParty.MainParty != null)
+            );
+        }
+
+        private static void Postfix()
+        {
+            if (!MpcClientCampaignTransfer.IsTransferPending)
+                return;
+
+            string activeState = "<unknown>";
+            try
+            {
+                activeState = Game.Current != null &&
+                    Game.Current.GameStateManager != null &&
+                    Game.Current.GameStateManager.ActiveState != null
+                    ? Game.Current.GameStateManager.ActiveState.GetType().Name
+                    : "null";
+            }
+            catch (Exception ex)
+            {
+                activeState = "state-read-error:" + ex.GetType().Name;
+            }
+
+            MpcSandboxLoadDiagnostics.Record(
+                "SANDBOX: OnLoadFinished completed. Campaign=" + (Campaign.Current != null) +
+                ", MainHero=" + (Hero.MainHero != null) + ", MainParty=" + (MobileParty.MainParty != null) +
+                ", ActiveState=" + activeState
+            );
+            HostConsole.WriteLine(
+                "[LOAD TRACE] SandBoxGameManager.OnLoadFinished completed. Campaign=" +
+                (Campaign.Current != null) +
+                ", MainHero=" + (Hero.MainHero != null) +
+                ", MainParty=" + (MobileParty.MainParty != null) +
+                ", ActiveState=" + activeState
+            );
+        }
+
+        private static Exception Finalizer(Exception __exception)
+        {
+            if (__exception != null && MpcClientCampaignTransfer.IsTransferPending)
+            {
+                HostConsole.WriteLine(
+                    "[!] [LOAD TRACE] Exception in SandBoxGameManager.OnLoadFinished: " +
+                    __exception
+                );
+                MpcSandboxLoadDiagnostics.Record("SANDBOX: Exception in OnLoadFinished: " + __exception);
+            }
+
+            return __exception;
+        }
+    }
+}
 
 namespace MultiplayerCampaignRebuildLayer
 {

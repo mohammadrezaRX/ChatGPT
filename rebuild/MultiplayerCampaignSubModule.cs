@@ -77,6 +77,8 @@ namespace MultiplayerCampaign
 
         private static bool _hostRequested;
 
+        private static bool _hostStarting;
+
         private static bool _clientRequested;
 
         private static string _clientAddress;
@@ -102,23 +104,56 @@ namespace MultiplayerCampaign
         {
             base.OnApplicationTick(dt);
 
-            // The local MPC profile creator runs outside the multiplayer Campaign tick.
-            MpcNativeCharacterCreationFix.Tick();
+            // This submodule is the single owner of client networking and campaign-transfer ticks.
+            RunApplicationStep("Character-creation tick", () => MpcNativeCharacterCreationFix.Tick(dt));
+            RunApplicationStep(
+                "Pending client-exit tick",
+                () => MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit()
+            );
 
-            // Keep game-state changes and network-message dispatch on Bannerlord's game thread.
-            MultiplayerCampaignRebuildLayer.MpcNetworkReconnectController.ProcessPendingClientExit();
+            RunApplicationStep(
+                "Network receive tick",
+                () =>
+                {
+                    MultiplayerNetworkClient networkClient = MultiplayerNetworkClient.Instance;
+                    if (networkClient != null)
+                        networkClient.Update();
+                }
+            );
 
-            // Receive the host's save while the client is still at the main menu.
-            MultiplayerNetworkClient networkClient = MultiplayerNetworkClient.Instance;
-            if (networkClient != null)
-                networkClient.Update();
+            // Advance transfer state on the game thread, including while there is no Campaign.
+            RunApplicationStep(
+                "Client campaign-transfer tick",
+                () => MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.Tick(dt)
+            );
 
-            // The transfer loader advances even when no Campaign exists yet.
-            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.Tick(dt);
+            // Do not touch the previous or partially loaded Campaign while it is being replaced.
+            if (Campaign.Current != null &&
+                !MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsTransferPending)
+            {
+                RunApplicationStep(
+                    "Campaign network-runtime tick",
+                    () => MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.Tick(dt)
+                );
+            }
+        }
 
-            // Guest time is frozen locally, so synchronization must not depend on Campaign.Tick.
-            if (Campaign.Current != null)
-                MultiplayerCampaignRebuildLayer.MpcNetworkRuntime.Tick(dt);
+        private static void RunApplicationStep(string stage, Action action)
+        {
+            if (action == null)
+                return;
+
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine(
+                    "[!] " + stage + " failed without aborting the game:" +
+                    Environment.NewLine + ex
+                );
+            }
         }
 
         protected override void OnGameStart(
@@ -237,69 +272,67 @@ namespace MultiplayerCampaign
 
         public static bool LoadHostCampaign()
         {
-            if (Campaign.Current != null)
-            {
-                HostConsole.WriteLine(
-                    "[*] MCC already loaded. Reusing current Campaign."
-                );
-                return true;
-            }
+            string stage = "checking current campaign";
 
             try
             {
-                HostConsole.WriteLine(
-                    "[*] Loading MCC..."
-                );
-
-                if (
-                    !MBSaveLoad.IsSaveGameFileExists(
-                        HostSaveName))
+                if (Campaign.Current != null)
                 {
                     HostConsole.WriteLine(
-                        "[!] MCC save was not found."
+                        "[*] MCC already loaded. Reusing current Campaign."
                     );
+                    return true;
+                }
 
+                stage = "checking MCC save slot";
+                HostConsole.WriteLine("[HOST LOAD] Checking MCC save slot.");
+
+                if (!MBSaveLoad.IsSaveGameFileExists(HostSaveName))
+                {
+                    HostConsole.WriteLine("[!] MCC save was not found.");
                     return false;
                 }
 
-                LoadResult result =
-                    MBSaveLoad.LoadSaveGameData(
-                        HostSaveName
-                    );
+                stage = "reading MCC save data";
+                HostConsole.WriteLine("[HOST LOAD] Reading MCC save data.");
 
-                if (
-                    result == null ||
-                    !result.Successful)
+                LoadResult result = MBSaveLoad.LoadSaveGameData(HostSaveName);
+                if (result == null || !result.Successful)
                 {
-                    HostConsole.WriteLine(
-                        "[!] MCC save could not be loaded."
-                    );
-
+                    HostConsole.WriteLine("[!] MCC save could not be loaded.");
                     return false;
                 }
 
-                HostConsole.WriteLine(
-                    "[*] MCC load requested."
-                );
+                stage = "constructing SandboxGameManager";
+                HostConsole.WriteLine("[HOST LOAD] Constructing SandboxGameManager.");
 
-                SandBoxGameManager manager =
-                    new SandBoxGameManager(
-                        result
-                    );
+                SandBoxGameManager manager = new SandBoxGameManager(result);
 
-                MBGameManager.StartNewGame(
-                    manager
-                );
+                // Remove the MPC overlay before handing control to Bannerlord's campaign state machine.
+                try
+                {
+                    ScreenManager.PopScreen();
+                    HostConsole.WriteLine("[*] Closed the Multiplayer Campaign screen before starting MCC.");
+                }
+                catch (Exception screenError)
+                {
+                    HostConsole.WriteLine("[!] Could not close the Multiplayer Campaign screen: " + screenError);
+                }
 
+                stage = "calling MBGameManager.StartNewGame";
+                HostConsole.WriteLine("[HOST LOAD] Starting the saved MCC campaign.");
+
+                MBGameManager.StartNewGame(manager);
+
+                HostConsole.WriteLine("[HOST LOAD] StartNewGame returned; waiting for Campaign initialization.");
                 return true;
             }
             catch (Exception ex)
             {
                 HostConsole.WriteLine(
-                    "[!] MCC load error: " +
-                    ex.Message
+                    "[!] MCC load failed at stage '" + stage + "':" +
+                    Environment.NewLine + ex
                 );
-
                 return false;
             }
         }
@@ -312,53 +345,71 @@ namespace MultiplayerCampaign
 
         public static void StartHostIfReady()
         {
-            if (!_hostRequested)
-            {
+            if (!_hostRequested || _host != null || _hostStarting)
                 return;
-            }
-
-            if (_host != null)
-            {
-                return;
-            }
 
             if (Campaign.Current == null)
-            {
                 return;
-            }
 
-            MultiplayerSessionId
-                .CreateWorldId(
-                    HostSaveName
-                );
+            _hostStarting = true;
+            MultiplayerCampaignHost host = null;
+            string stage = "creating session id";
 
-            MultiplayerSessionState
-                .StartHost();
-
-            _host =
-                new MultiplayerCampaignHost(
-                    LocalPlayerState.GetDisplayName()
-                );
-
-            _host.Start();
-
-            if (!_host.IsRunning)
+            try
             {
+                HostConsole.WriteLine("[HOST START] Beginning host startup.");
+
+                MultiplayerSessionId.CreateWorldId(HostSaveName);
+
+                stage = "setting host session state";
+                HostConsole.WriteLine("[HOST START] Setting host session state.");
+                MultiplayerSessionState.StartHost();
+
+                stage = "constructing TCP host";
+                HostConsole.WriteLine("[HOST START] Constructing TCP host.");
+                host = new MultiplayerCampaignHost(LocalPlayerState.GetDisplayName());
+                _host = host;
+
+                stage = "starting TCP listener on port 25565";
+                HostConsole.WriteLine("[HOST START] Starting TCP listener on port 25565.");
+                host.Start();
+
+                if (!host.IsRunning)
+                {
+                    _host = null;
+                    _hostRequested = false;
+                    MultiplayerSessionState.Reset();
+                    MultiplayerSessionId.Reset();
+
+                    HostConsole.WriteLine(
+                        "[!] LAN host could not start. " +
+                        "Check whether TCP port 25565 is already in use."
+                    );
+                    return;
+                }
+
+                HostConsole.WriteLine(
+                    "[*] Host startup complete. World session: " +
+                    MultiplayerSessionId.Get()
+                );
+            }
+            catch (Exception ex)
+            {
+                try { host?.Stop(); } catch { }
                 _host = null;
                 _hostRequested = false;
                 MultiplayerSessionState.Reset();
+                MultiplayerSessionId.Reset();
 
                 HostConsole.WriteLine(
-                    "[!] LAN host could not start. " +
-                    "Check whether TCP port 25565 is already in use."
+                    "[!] HOST START FAILED at stage '" + stage + "':" +
+                    Environment.NewLine + ex
                 );
-                return;
             }
-
-            HostConsole.WriteLine(
-                "[*] World session: " +
-                MultiplayerSessionId.Get()
-            );
+            finally
+            {
+                _hostStarting = false;
+            }
         }
 
         /*
@@ -376,7 +427,11 @@ namespace MultiplayerCampaign
              * TCP must remain alive.
              */
 
-            if (_loadingTransferredWorld)
+            bool preserveTransferredConnection =
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                    .ShouldPreserveConnectionOnGameEnd(game);
+
+            if (_loadingTransferredWorld || preserveTransferredConnection)
             {
                 base.OnGameEnd(game);
                 return;
@@ -390,22 +445,30 @@ namespace MultiplayerCampaign
                 .Instance
                 .Disconnect();
 
+            MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                .MarkTransferredSessionEnded();
+
             base.OnGameEnd(game);
         }
 
         protected override void OnSubModuleUnloaded()
         {
-            RemotePlayerManager.Clear();
+            bool preserveTransferredSession =
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                    .ShouldPreserveConnectionOnSubModuleUnload() ||
+                _loadingTransferredWorld;
 
-            StopHost();
-
-            MultiplayerNetworkClient
-                .Instance
-                .Disconnect();
+            if (!preserveTransferredSession)
+            {
+                RemotePlayerManager.Clear();
+                StopHost();
+                MultiplayerNetworkClient.Instance.Disconnect();
+                MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer
+                    .MarkTransferredSessionEnded();
+            }
 
             _clientRequested = false;
             _clientAddress = null;
-
             base.OnSubModuleUnloaded();
         }
     

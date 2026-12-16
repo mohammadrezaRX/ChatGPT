@@ -2500,115 +2500,6 @@ public static class MultiplayerCampaignEntryPoint
 
 
 // ============================================================
-// CAMPAIGN BEHAVIOR V2
-// ============================================================
-
-public sealed class MultiplayerCampaignBehaviorV2
-    : CampaignBehaviorBase
-{
-    private bool _initialized;
-
-    public override void RegisterEvents()
-    {
-        CampaignEvents
-            .TickEvent
-            .AddNonSerializedListener(
-                this,
-                OnTick
-            );
-
-        CampaignEvents
-            .OnGameLoadedEvent
-            .AddNonSerializedListener(
-                this,
-                _ => OnGameLoadFinished()
-            );
-    }
-
-    private void OnTick(
-        float dt)
-    {
-        if (
-            !_initialized)
-        {
-            _initialized =
-                true;
-
-            CampaignBehaviorSafePatch
-                .Start();
-        }
-
-        CampaignBehaviorSafePatch
-            .Tick(
-                dt
-            );
-    }
-
-    private void OnGameLoadFinished()
-    {
-        if (
-            Campaign.Current == null)
-        {
-            return;
-        }
-
-        try
-        {
-            CampaignSessionCoordinator
-                .Update();
-
-            CampaignSafeStartup
-                .Initialize();
-
-            CampaignSafeStartup
-                .Update();
-
-            MultiplayerCampaignGameState
-                .SetCampaignReady(
-                    Campaign.Current != null &&
-                    Hero.MainHero != null &&
-                    MobileParty.MainParty != null
-                );
-        }
-        catch
-        {
-        }
-    }
-
-    public override void SyncData(
-        IDataStore dataStore)
-    {
-        /*
-         * Network session data must not be serialized
-         * into Bannerlord's Campaign save.
-         *
-         * The Campaign itself remains authoritative for
-         * local persistent data.
-         */
-    }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// ============================================================
 // FINAL MULTIPLAYER TICK V3
 // ============================================================
 
@@ -2946,190 +2837,8 @@ public static class MultiplayerCampaignServiceEntry
 
 
 // ============================================================
-// FINAL CAMPAIGN BEHAVIOR
-// ============================================================
-
-public sealed class MultiplayerCampaignFinalBehavior
-    : CampaignBehaviorBase
-{
-    private bool _initialized;
-
-    public override void RegisterEvents()
-    {
-        CampaignEvents
-            .TickEvent
-            .AddNonSerializedListener(
-                this,
-                OnTick
-            );
-
-        CampaignEvents.OnGameLoadedEvent
-            .AddNonSerializedListener(
-                this,
-                starter => OnGameLoaded(starter));
-    }
-
-    private void OnTick(
-        float dt)
-    {
-        if (!_initialized)
-        {
-            _initialized =
-                true;
-
-            FinalModLifecycle
-                .CampaignStart();
-        }
-
-        FinalModLifecycle
-            .Tick(
-                dt
-            );
-    }
-
-    private void OnGameLoaded(CampaignGameStarter starter)
-    {
-        if (
-            Campaign.Current == null)
-        {
-            return;
-        }
-
-        try
-        {
-            CampaignSafeStartup
-                .Update();
-
-            CampaignSessionCoordinator
-                .Update();
-
-            MultiplayerCampaignGameState
-                .SetCampaignReady(
-                    Campaign.Current != null &&
-                    Hero.MainHero != null &&
-                    MobileParty.MainParty != null
-                );
-        }
-        catch
-        {
-        }
-    }
-
-    public override void SyncData(
-        IDataStore dataStore)
-    {
-        /*
-         * Network player state is session-only.
-         *
-         * Do not write it into Campaign save data.
-         */
-    }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// ============================================================
 // END OF REBUILT MULTIPLAYER CAMPAIGN
 // ============================================================
-// ============================================================
-// FINAL MODULE WRAPPER
-// ============================================================
-
-public sealed class MultiplayerCampaignFinalSubModule
-    : MBSubModuleBase
-{
-    protected override void OnSubModuleLoad()
-    {
-        base.OnSubModuleLoad();
-
-        FinalSubmoduleCallback
-            .OnLoad();
-    }
-
-    protected override void OnGameStart(
-        Game game,
-        IGameStarter gameStarter)
-    {
-        base.OnGameStart(
-            game,
-            gameStarter
-        );
-
-        if (
-            game == null ||
-            gameStarter == null)
-        {
-            return;
-        }
-
-        if (
-            game.GameType is Campaign &&
-            gameStarter is CampaignGameStarter starter)
-        {
-            starter.AddBehavior(
-                new MultiplayerCampaignFinalBehavior()
-            );
-        }
-    }
-
-    public override void OnGameEnd(
-        Game game)
-    {
-        FinalSubmoduleCallback
-            .OnCampaignEnd();
-
-        base.OnGameEnd(
-            game
-        );
-    }
-
-    protected override void OnSubModuleUnloaded()
-    {
-        FinalSubmoduleCallback
-            .OnUnload();
-
-        base.OnSubModuleUnloaded();
-    }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 // ============================================================
 // FINAL SAFE API
 // ============================================================
@@ -3747,17 +3456,31 @@ namespace MultiplayerCampaign
 
         private void OnCampaignTick(float dt)
         {
-            // Network client messages and world synchronization are pumped by
-            // MultiplayerCampaignSubModule.OnApplicationTick, including at the menu.
-            MultiplayerCampaignSubModule.StartHostIfReady();
-
-            _hostMaintenanceTimer += Math.Max(0f, Math.Min(1f, dt));
-            if (_hostMaintenanceTimer >= 0.10f)
+            try
             {
-                _hostMaintenanceTimer = 0f;
-                MultiplayerCampaignHost host = MultiplayerCampaignSubModule.GetHost();
-                if (host != null)
-                    host.Update();
+                // The old Campaign is being destroyed/replaced during a guest transfer.
+                if (MultiplayerCampaignRebuildLayer.MpcClientCampaignTransfer.IsTransferPending)
+                    return;
+
+                // Start the listener only after the authoritative campaign exists.
+                MultiplayerCampaignSubModule.StartHostIfReady();
+
+                _hostMaintenanceTimer += Math.Max(0f, Math.Min(1f, dt));
+                if (_hostMaintenanceTimer >= 0.10f)
+                {
+                    _hostMaintenanceTimer = 0f;
+                    MultiplayerCampaignHost host = MultiplayerCampaignSubModule.GetHost();
+                    if (host != null)
+                        host.Update();
+                }
+            }
+            catch (Exception ex)
+            {
+                // Never let an MPC host/network callback take down the campaign tick.
+                HostConsole.WriteLine(
+                    "[!] Campaign host tick failed:" +
+                    Environment.NewLine + ex
+                );
             }
         }
 

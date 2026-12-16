@@ -42,6 +42,7 @@ using System.Threading.Tasks;
 using System.Threading;
 using System;
 using TaleWorlds.CampaignSystem.Actions;
+using TaleWorlds.CampaignSystem.CharacterDevelopment;
 using TaleWorlds.CampaignSystem.CharacterCreationContent;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Roster;
@@ -677,6 +678,7 @@ namespace MultiplayerCampaignRebuildLayer
         public static bool TryCreateOrRestore(
             string clientId,
             string displayName,
+            string characterProfileData,
             out RemoteCampaignPlayerRecord record,
             out string error)
         {
@@ -695,6 +697,10 @@ namespace MultiplayerCampaignRebuildLayer
                 error = "The client identity is invalid.";
                 return false;
             }
+
+            GuestCharacterProfile profile;
+            if (!TryReadCharacterProfile(characterProfileData, out profile, out error))
+                return false;
 
             RemoteCampaignPlayerRecord saved;
             if (RemoteCampaignPlayerRegistry.TryGet(clientId, out saved))
@@ -723,25 +729,34 @@ namespace MultiplayerCampaignRebuildLayer
 
             try
             {
-                CharacterObject hostTemplate = CharacterObject.PlayerCharacter;
-                if (hostTemplate == null || hostTemplate.Culture == null)
+                CultureObject culture = null;
+                foreach (CultureObject candidate in MBObjectManager.Instance.GetObjectTypeList<CultureObject>())
                 {
-                    error = "The host's character template is unavailable.";
+                    if (candidate != null &&
+                        string.Equals(candidate.StringId, profile.CultureId, StringComparison.Ordinal))
+                    {
+                        culture = candidate;
+                        break;
+                    }
+                }
+
+                if (culture == null || culture.LordTemplates == null)
+                {
+                    error = "The selected character culture is unavailable in the host campaign: " + profile.CultureId;
                     return false;
                 }
 
-                CultureObject culture = hostTemplate.Culture;
                 Settlement home = FindHome(culture);
                 if (home == null)
                 {
-                    error = "No suitable town exists for the joining player.";
+                    error = "No suitable town exists for the joining player's culture.";
                     return false;
                 }
 
-                CharacterObject template = FindLordTemplate(culture, hostTemplate.IsFemale);
+                CharacterObject template = FindLordTemplate(culture, profile.IsFemale);
                 if (template == null)
                 {
-                    error = "No lord template is available for the host's culture.";
+                    error = "No lord template is available for the selected culture and gender.";
                     return false;
                 }
 
@@ -755,27 +770,32 @@ namespace MultiplayerCampaignRebuildLayer
                 }
 
                 clan = Clan.CreateClan(clanId);
-                string cleanName = NetworkUtilities.SafeName(displayName);
-                string hostName = Hero.MainHero != null && Hero.MainHero.Name != null
-                    ? Hero.MainHero.Name.ToString()
-                    : "";
+                string cleanName = NetworkUtilities.SafeName(profile.Name);
+                if (string.IsNullOrWhiteSpace(cleanName))
+                    cleanName = NetworkUtilities.SafeName(displayName);
 
-                if (!string.IsNullOrWhiteSpace(hostName) &&
-                    string.Equals(cleanName, hostName, StringComparison.OrdinalIgnoreCase))
-                {
-                    const string guestSuffix = " (Guest)";
-                    int maxBaseLength = 32 - guestSuffix.Length;
-                    if (cleanName.Length > maxBaseLength)
-                        cleanName = cleanName.Substring(0, maxBaseLength);
-                    cleanName += guestSuffix;
-                }
-                TextObject clanName = new TextObject(cleanName + "'s Clan");
+                TextObject clanName = new TextObject(
+                    string.IsNullOrWhiteSpace(profile.ClanName)
+                        ? cleanName + "'s Clan"
+                        : NetworkUtilities.SafeName(profile.ClanName)
+                );
                 clan.ChangeClanName(clanName, clanName);
                 clan.Culture = culture;
                 int bannerSeed = (int)(
                     Math.Abs((long)clientId.GetHashCode()) % int.MaxValue
                 ) + 1;
                 clan.Banner = Banner.CreateRandomClanBanner(bannerSeed);
+                if (!string.IsNullOrWhiteSpace(profile.BannerCode))
+                {
+                    try
+                    {
+                        clan.Banner = new Banner(profile.BannerCode);
+                    }
+                    catch (Exception bannerError)
+                    {
+                        HostConsole.WriteLine("[!] Guest banner profile could not be restored; using generated banner: " + bannerError.Message);
+                    }
+                }
                 clan.IsNoble = true;
                 clan.SetInitialHomeSettlement(home);
                 clan.CalculateMidSettlement();
@@ -785,11 +805,13 @@ namespace MultiplayerCampaignRebuildLayer
                     home,
                     clan,
                     null,
-                    25
+                    profile.Age
                 );
 
                 if (hero == null)
                     throw new InvalidOperationException("HeroCreator returned null.");
+
+                ApplyCharacterProfile(hero, profile);
 
                 TextObject heroName = new TextObject(cleanName);
                 hero.SetName(heroName, heroName);
@@ -804,6 +826,11 @@ namespace MultiplayerCampaignRebuildLayer
                 party = MobilePartyHelper.SpawnLordParty(hero, home);
                 if (party == null)
                     throw new InvalidOperationException("SpawnLordParty returned null.");
+
+                // SpawnLordParty builds a normal lord party with its template's default troops.
+                // This is a player-controlled character party, so keep the Hero and remove the
+                // generated non-hero garrison instead of silently giving the guest 50+ soldiers.
+                ClearSpawnedNonHeroTroops(party);
 
                 if (!hero.IsAlive || hero.Clan != clan || clan.Leader != hero ||
                     hero.PartyBelongedTo != party || party.LeaderHero != hero ||
@@ -847,7 +874,188 @@ namespace MultiplayerCampaignRebuildLayer
             }
         }
 
-        private static void ActivateHero(Hero hero)
+        private sealed class GuestCharacterProfile
+        {
+            public string Name;
+            public string ClanName;
+            public string CultureId;
+            public string BannerCode;
+            public string BattleEquipmentCode;
+            public string CivilianEquipmentCode;
+            public int Age;
+            public int Level;
+            public bool IsFemale;
+            public CharacterCode FaceCode;
+            public int UnspentFocusPoints;
+            public int UnspentAttributePoints;
+            public readonly Dictionary<string, int> Attributes = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> Skills = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> Focuses = new Dictionary<string, int>(StringComparer.Ordinal);
+        }
+
+        private static bool TryReadCharacterProfile(
+            string encoded,
+            out GuestCharacterProfile profile,
+            out string error)
+        {
+            profile = null;
+            error = null;
+
+            if (string.IsNullOrWhiteSpace(encoded) ||
+                encoded.Length > 512 * 1024 ||
+                !(encoded.StartsWith("MPC_PROFILE_2:", StringComparison.Ordinal) ||
+                  encoded.StartsWith("MPC_PROFILE_3:", StringComparison.Ordinal)))
+            {
+                error = "The client did not provide a valid saved character profile.";
+                return false;
+            }
+
+            try
+            {
+                const string prefix = "MPC_PROFILE_";
+                int separator = encoded.IndexOf(':');
+                if (separator <= prefix.Length)
+                    throw new InvalidDataException("Character profile prefix is malformed.");
+
+                byte[] bytes = Convert.FromBase64String(encoded.Substring(separator + 1));
+                if (bytes.Length == 0 || bytes.Length > 384 * 1024)
+                    throw new InvalidDataException("Character profile payload size is invalid.");
+
+                GuestCharacterProfile parsed = new GuestCharacterProfile();
+                using (MemoryStream stream = new MemoryStream(bytes))
+                using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
+                {
+                    int version = reader.ReadInt32();
+                    if (version != 2 && version != 3)
+                        throw new InvalidDataException("Unsupported character profile version.");
+
+                    parsed.Name = reader.ReadString();
+                    parsed.ClanName = version >= 3 ? reader.ReadString() : parsed.Name + "'s Clan";
+                    parsed.CultureId = reader.ReadString();
+                    parsed.Age = Math.Max(18, Math.Min(60, reader.ReadInt32()));
+                    parsed.IsFemale = reader.ReadBoolean();
+                    string characterCode = reader.ReadString();
+                    parsed.BannerCode = reader.ReadString();
+                    parsed.BattleEquipmentCode = reader.ReadString();
+                    parsed.CivilianEquipmentCode = reader.ReadString();
+                    parsed.Level = Math.Max(1, Math.Min(100, reader.ReadInt32()));
+
+                    int attributeCount = reader.ReadInt32();
+                    if (attributeCount < 0 || attributeCount > 32)
+                        throw new InvalidDataException("Character attribute count is invalid.");
+
+                    for (int i = 0; i < attributeCount; i++)
+                    {
+                        string id = reader.ReadString();
+                        int value = reader.ReadInt32();
+                        if (!string.IsNullOrWhiteSpace(id) && value >= 0 && value <= 20)
+                            parsed.Attributes[id] = value;
+                    }
+
+                    int skillCount = reader.ReadInt32();
+                    if (skillCount < 0 || skillCount > 256)
+                        throw new InvalidDataException("Character skill count is invalid.");
+
+                    for (int i = 0; i < skillCount; i++)
+                    {
+                        string id = reader.ReadString();
+                        int value = reader.ReadInt32();
+                        int focus = reader.ReadInt32();
+                        if (!string.IsNullOrWhiteSpace(id))
+                        {
+                            parsed.Skills[id] = Math.Max(0, Math.Min(300, value));
+                            parsed.Focuses[id] = Math.Max(0, Math.Min(5, focus));
+                        }
+                    }
+
+                    parsed.UnspentFocusPoints = Math.Max(0, Math.Min(100, reader.ReadInt32()));
+                    parsed.UnspentAttributePoints = Math.Max(0, Math.Min(100, reader.ReadInt32()));
+
+                    if (stream.Position != stream.Length)
+                        throw new InvalidDataException("Unexpected trailing data in character profile.");
+
+                    if (string.IsNullOrWhiteSpace(parsed.Name) ||
+                        string.IsNullOrWhiteSpace(parsed.CultureId) ||
+                        string.IsNullOrWhiteSpace(characterCode))
+                        throw new InvalidDataException("The selected character profile is incomplete.");
+
+                    parsed.FaceCode = CharacterCode.CreateFrom(characterCode);
+                    if (parsed.FaceCode == null)
+                        throw new InvalidDataException("The selected character's appearance code is invalid.");
+                }
+
+                profile = parsed;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Could not read the selected character profile: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static void ApplyCharacterProfile(Hero hero, GuestCharacterProfile profile)
+        {
+            if (hero == null || profile == null || profile.FaceCode == null)
+                throw new ArgumentNullException("Character profile is incomplete.");
+
+            CharacterCode face = profile.FaceCode;
+            hero.StaticBodyProperties = face.BodyProperties.StaticProperties;
+            hero.Weight = face.BodyProperties.Weight;
+            hero.Build = face.BodyProperties.Build;
+            hero.IsFemale = profile.IsFemale;
+
+            if (hero.CharacterObject != null)
+                hero.CharacterObject.Race = face.Race;
+
+            if (!string.IsNullOrWhiteSpace(profile.BattleEquipmentCode))
+            {
+                Equipment battle = Equipment.CreateFromEquipmentCode(profile.BattleEquipmentCode);
+                if (battle != null && hero.BattleEquipment != null)
+                    hero.BattleEquipment.FillFrom(battle, false);
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.CivilianEquipmentCode))
+            {
+                Equipment civilian = Equipment.CreateFromEquipmentCode(profile.CivilianEquipmentCode);
+                if (civilian != null && hero.CivilianEquipment != null)
+                    hero.CivilianEquipment.FillFrom(civilian, false);
+            }
+
+            if (hero.HeroDeveloper != null)
+            {
+                hero.HeroDeveloper.ClearHero();
+
+                foreach (CharacterAttribute attribute in Game.Current.ObjectManager.GetObjectTypeList<CharacterAttribute>())
+                {
+                    if (attribute == null)
+                        continue;
+
+                    int value;
+                    if (profile.Attributes.TryGetValue(attribute.StringId, out value))
+                        hero.HeroDeveloper.AddAttribute(attribute, value, false);
+                }
+
+                foreach (SkillObject skill in Game.Current.ObjectManager.GetObjectTypeList<SkillObject>())
+                {
+                    if (skill == null)
+                        continue;
+
+                    int value;
+                    if (profile.Skills.TryGetValue(skill.StringId, out value))
+                        hero.HeroDeveloper.SetInitialSkillLevel(skill, value);
+
+                    int focus;
+                    if (profile.Focuses.TryGetValue(skill.StringId, out focus) && focus > 0)
+                        hero.HeroDeveloper.AddFocus(skill, focus, false);
+                }
+
+                hero.HeroDeveloper.UnspentFocusPoints = profile.UnspentFocusPoints;
+                hero.HeroDeveloper.UnspentAttributePoints = profile.UnspentAttributePoints;
+            }
+        }
+
+        public static void ActivateHero(Hero hero)
         {
             if (hero == null)
                 return;
@@ -906,6 +1114,28 @@ namespace MultiplayerCampaignRebuildLayer
             }
         }
 
+        private static void ClearSpawnedNonHeroTroops(MobileParty party)
+        {
+            if (party == null || party.MemberRoster == null)
+                return;
+
+            int generatedTroops = party.MemberRoster.TotalRegulars;
+            if (generatedTroops > 0)
+                party.MemberRoster.RemoveNumberOfNonHeroTroopsRandomly(generatedTroops);
+
+            int remainingTroops = party.MemberRoster.TotalRegulars;
+            if (remainingTroops != 0)
+                throw new InvalidOperationException(
+                    "The guest party still contains " + remainingTroops +
+                    " generated non-hero troops after cleanup."
+                );
+
+            HostConsole.WriteLine(
+                "[*] Cleared " + generatedTroops +
+                " default troops from the joining player's party; Hero/companions were preserved."
+            );
+        }
+
         public static void ApplyHumanControl(MobileParty party)
         {
             if (party == null || !party.IsActive)
@@ -913,6 +1143,8 @@ namespace MultiplayerCampaignRebuildLayer
 
             // Real campaign parties are rendered by Bannerlord's normal map-party system.
             party.IsVisible = true;
+            if (party.Party != null)
+                party.Party.SetVisualAsDirty();
 
             if (party.Ai == null)
                 return;
@@ -1144,6 +1376,8 @@ namespace MultiplayerCampaignRebuildLayer
                 party.CurrentSettlement != null || party.MapEvent != null)
             {
                 party.Position = new CampaignVec2(target, onLand);
+                if (party.Party != null)
+                    party.Party.SetVisualAsDirty();
                 track.Velocity = Vec2.Zero;
                 track.Gliding = false;
                 Gliding.Remove(party);
@@ -1189,6 +1423,8 @@ namespace MultiplayerCampaignRebuildLayer
                     party.CurrentSettlement != null || party.MapEvent != null)
                 {
                     party.Position = new CampaignVec2(track.Target, track.OnLand);
+                    if (party.Party != null)
+                        party.Party.SetVisualAsDirty();
                     track.Gliding = false;
                     Gliding.RemoveAt(i);
                 }
@@ -1198,6 +1434,8 @@ namespace MultiplayerCampaignRebuildLayer
                         position + delta.Normalized() * step,
                         track.OnLand
                     );
+                    if (party.Party != null)
+                        party.Party.SetVisualAsDirty();
                 }
             }
         }

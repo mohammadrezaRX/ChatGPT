@@ -296,17 +296,44 @@ namespace MultiplayerCampaign
 
         public void ExecuteStartHost()
         {
-            string name = string.IsNullOrWhiteSpace(PlayerName) ? "Host" : PlayerName.Trim();
-            LocalPlayerState.SetDisplayName(name);
-            StatusText = "LOADING MCC...";
-            MultiplayerCampaignSubModule.RequestHost();
-            if (!MultiplayerCampaignSubModule.LoadHostCampaign())
+            try
             {
-                StatusText = "MCC LOAD FAILED";
-                MultiplayerCampaignSubModule.StopHost();
-                return;
+                // Enable the diagnostic file before loading the host save so that
+                // failures during both campaign loading and listener startup survive a crash.
+                try
+                {
+                    MultiplayerCampaignRebuildLayer.MpcSandboxLoadDiagnostics.Reset();
+                }
+                catch (Exception diagnosticError)
+                {
+                    HostConsole.WriteLine("[!] Could not initialize host diagnostics: " + diagnosticError);
+                }
+
+                string name = string.IsNullOrWhiteSpace(PlayerName) ? "Host" : PlayerName.Trim();
+                LocalPlayerState.SetDisplayName(name);
+                StatusText = "LOADING MCC...";
+                HostConsole.WriteLine("[HOST FLOW] Host button selected. Name=" + name);
+
+                MultiplayerCampaignSubModule.RequestHost();
+                if (!MultiplayerCampaignSubModule.LoadHostCampaign())
+                {
+                    StatusText = "MCC LOAD FAILED";
+                    MultiplayerCampaignSubModule.StopHost();
+                    return;
+                }
+
+                StatusText = "MCC LOADED";
+                HostConsole.WriteLine("[HOST FLOW] MCC load request accepted.");
             }
-            StatusText = "MCC LOADED";
+            catch (Exception ex)
+            {
+                StatusText = "HOST START FAILED";
+                HostConsole.WriteLine(
+                    "[!] Host button failed:" +
+                    Environment.NewLine + ex
+                );
+                MultiplayerCampaignSubModule.StopHost();
+            }
         }
 
         public void ExecuteJoinHost()
@@ -337,19 +364,9 @@ namespace MultiplayerCampaign
             // The profile is now locally selected. Host-save character binding is a separate next step.
             LocalPlayerState.SetDisplayName(character);
             PlayerName = character;
-            StatusText = "LOADING LOCAL MCC...";
+            StatusText = "CONNECTING TO HOST...";
             if (!MultiplayerSessionStartup.StartClient(IpAddress.Trim()))
-                StatusText = "MCC LOAD FAILED";
-        }
-
-        public void UpdateNetwork()
-        {
-            MultiplayerNetworkClient.Instance.Update();
-            if (MultiplayerNetworkClient.Instance.ConsumeWorldReady())
-            {
-                StatusText = "LOADING HOST WORLD...";
-                MultiplayerWorldTransfer.FinishClientLoad();
-            }
+                StatusText = "COULD NOT START HOST CONNECTION";
         }
 
         private static string GetSlotLabel(int slot)
@@ -438,12 +455,6 @@ namespace MultiplayerCampaign
             }
         }
 
-        protected override void OnFrameTick(float dt)
-        {
-            base.OnFrameTick(dt);
-            if (_vm != null) _vm.UpdateNetwork();
-        }
-
         protected override void OnDeactivate()
         {
             if (_layer != null)
@@ -485,9 +496,30 @@ internal static class MpcNativeCharacterCreationFix
         private static bool _profileActive;
         private static bool _exitPending;
         private static bool _waitingForMenu;
-        private static int _menuWaitTicks;
+        private static bool _creatorStateOpened;
+        private static float _menuStableSeconds;
         private static DateTime _requestUtc;
         private static string _returnStatus = "";
+
+        internal static bool IsAtStableMainMenu()
+        {
+            try
+            {
+                if (Game.Current != null)
+                    return false;
+
+                MBGameManager manager = MBGameManager.Current;
+                if (manager != null && manager.IsEnding)
+                    return false;
+
+                GameStateManager stateManager = GameStateManager.Current;
+                return stateManager != null && stateManager.ActiveState is InitialState;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public static bool IsProfileCreationActive
         {
@@ -510,8 +542,21 @@ internal static class MpcNativeCharacterCreationFix
                 _profileActive = true;
                 _exitPending = false;
                 _waitingForMenu = false;
+                _menuStableSeconds = 0f;
+                _creatorStateOpened = false;
                 _requestUtc = DateTime.UtcNow;
                 _returnStatus = "";
+            }
+        }
+
+        public static bool TryMarkCreatorStateOpened()
+        {
+            lock (Sync)
+            {
+                if (!_profileActive || _creatorStateOpened)
+                    return false;
+                _creatorStateOpened = true;
+                return true;
             }
         }
 
@@ -525,7 +570,7 @@ internal static class MpcNativeCharacterCreationFix
             }
         }
 
-        public static void Tick()
+        public static void Tick(float dt)
         {
             bool shouldStart = false;
             bool shouldExit = false;
@@ -555,13 +600,21 @@ internal static class MpcNativeCharacterCreationFix
                     shouldExit = true;
                 }
 
-                if (_waitingForMenu && Campaign.Current == null)
+                if (_waitingForMenu)
                 {
-                    _menuWaitTicks++;
-                    if (_menuWaitTicks >= 4)
+                    if (IsAtStableMainMenu())
                     {
-                        _waitingForMenu = false;
-                        shouldReturn = true;
+                        _menuStableSeconds += Math.Max(0f, Math.Min(0.5f, dt));
+                        if (_menuStableSeconds >= 1.0f)
+                        {
+                            _waitingForMenu = false;
+                            _menuStableSeconds = 0f;
+                            shouldReturn = true;
+                        }
+                    }
+                    else
+                    {
+                        _menuStableSeconds = 0f;
                     }
                 }
             }
@@ -573,12 +626,13 @@ internal static class MpcNativeCharacterCreationFix
                     if (Campaign.Current != null)
                         throw new InvalidOperationException("Exit the current campaign before creating a local MPC character.");
 
-                    // This is the same entry path used by Bannerlord's own Sandbox new-campaign flow.
+                    // The native CharacterCreationManager requires Bannerlord's campaign behaviors.
+                    // This short-lived Sandbox context is never saved or used as a playable campaign.
                     ScreenManager.PopScreen();
                     MBGameManager.StartNewGame(
                         new SandBoxGameManager(() => new Campaign(CampaignGameMode.Campaign)));
 
-                    HostConsole.WriteLine("[*] Started a temporary Sandbox campaign for native character creation.");
+                    HostConsole.WriteLine("[*] Bootstrapped the temporary Sandbox context for native character creation.");
                 }
                 catch (Exception ex)
                 {
@@ -588,7 +642,7 @@ internal static class MpcNativeCharacterCreationFix
                         _profileActive = false;
                         _returnStatus = "COULD NOT START CHARACTER CREATION: " + ex.Message;
                         _waitingForMenu = true;
-                        _menuWaitTicks = 0;
+                        _menuStableSeconds = 0f;
                     }
                     HostConsole.WriteLine("[!] Character creator startup failed: " + ex);
                 }
@@ -603,7 +657,7 @@ internal static class MpcNativeCharacterCreationFix
                     {
                         _opening = false;
                         _waitingForMenu = true;
-                        _menuWaitTicks = 0;
+                        _menuStableSeconds = 0f;
                     }
                     HostConsole.WriteLine("[*] Temporary character-creation campaign closed.");
                 }
@@ -685,6 +739,112 @@ internal static class MpcNativeCharacterCreationFix
                 _exitPending = true;
                 _returnStatus = status ?? "CHARACTER SAVE FAILED";
             }
+        }
+    }
+
+    [HarmonyPatch(typeof(SandBoxGameManager), "OnLoadFinished")]
+    internal static class MpcSkipCharacterCreationIntroPatch
+    {
+        private static void Postfix(SandBoxGameManager __instance)
+        {
+            if (__instance == null || !MpcNativeCharacterCreationFix.TryMarkCreatorStateOpened())
+                return;
+
+            try
+            {
+                MethodInfo launch = AccessTools.Method(
+                    typeof(SandBoxGameManager),
+                    "LaunchSandboxCharacterCreation"
+                );
+
+                if (launch != null)
+                {
+                    try
+                    {
+                        launch.Invoke(__instance, null);
+                        HostConsole.WriteLine("[*] Opened native Character Creator directly; skipped campaign intro/story presentation.");
+                        return;
+                    }
+                    catch (Exception launchError)
+                    {
+                        HostConsole.WriteLine(
+                            "[!] Direct Sandbox character-creator launch failed; trying the native state fallback: " +
+                            launchError
+                        );
+                    }
+                }
+
+                OpenCharacterCreationStateFallback();
+                HostConsole.WriteLine("[*] Opened native Character Creator through the game-state fallback.");
+            }
+            catch (Exception ex)
+            {
+                HostConsole.WriteLine("[!] Could not open native Character Creator:" + Environment.NewLine + ex);
+                MpcNativeCharacterCreationFix.MarkProfileSaveFailed(
+                    "COULD NOT OPEN CHARACTER CREATOR: " + ex.GetBaseException().Message
+                );
+            }
+        }
+
+        private static void OpenCharacterCreationStateFallback()
+        {
+            Game game = Game.Current;
+            GameStateManager manager = game != null ? game.GameStateManager : null;
+            if (manager == null)
+                throw new InvalidOperationException("The temporary Sandbox GameStateManager is not ready.");
+
+            Type stateType = MpcNativeCharacterCreationFix.FindCharacterCreationStateType();
+            if (stateType == null)
+                throw new TypeLoadException("Bannerlord's CharacterCreationState type was not found.");
+
+            MethodInfo createState = null;
+            MethodInfo[] methods = manager.GetType().GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+            );
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo candidate = methods[i];
+                if (candidate == null || candidate.Name != "CreateState" ||
+                    !candidate.IsGenericMethodDefinition ||
+                    candidate.GetGenericArguments().Length != 1 ||
+                    candidate.GetParameters().Length != 0)
+                    continue;
+
+                createState = candidate;
+                break;
+            }
+
+            if (createState == null)
+                throw new MissingMethodException("GameStateManager.CreateState<T>() was not found.");
+
+            object state = createState.MakeGenericMethod(stateType).Invoke(manager, null);
+            if (state == null)
+                throw new InvalidOperationException("CharacterCreationState could not be created.");
+
+            MethodInfo cleanAndPush = null;
+            MethodInfo[] managerMethods = manager.GetType().GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic
+            );
+            for (int i = 0; i < managerMethods.Length; i++)
+            {
+                MethodInfo candidate = managerMethods[i];
+                if (candidate == null || candidate.Name != "CleanAndPushState")
+                    continue;
+
+                ParameterInfo[] parameters = candidate.GetParameters();
+                if (parameters.Length == 2 &&
+                    parameters[1].ParameterType == typeof(int) &&
+                    parameters[0].ParameterType.IsAssignableFrom(stateType))
+                {
+                    cleanAndPush = candidate;
+                    break;
+                }
+            }
+
+            if (cleanAndPush == null)
+                throw new MissingMethodException("GameStateManager.CleanAndPushState was not found.");
+
+            cleanAndPush.Invoke(manager, new object[] { state, 0 });
         }
     }
 
@@ -813,11 +973,16 @@ internal static class MpcNativeCharacterCreationFix
             string civilianEquipment = hero.CivilianEquipment == null
                 ? "" : hero.CivilianEquipment.CalculateEquipmentCode();
 
+            string clanName = hero.Clan != null && hero.Clan.Name != null
+                ? hero.Clan.Name.ToString()
+                : (name ?? "Player") + "'s Clan";
+
             using (MemoryStream memory = new MemoryStream())
             using (System.IO.BinaryWriter writer = new System.IO.BinaryWriter(memory, Encoding.UTF8, true))
             {
-                writer.Write(2);
+                writer.Write(3);
                 writer.Write(name ?? "Player");
+                writer.Write(clanName);
                 writer.Write(culture == null ? "" : culture.StringId);
                 writer.Write(startingAge);
                 writer.Write(hero.IsFemale);
@@ -854,9 +1019,325 @@ internal static class MpcNativeCharacterCreationFix
                 writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.UnspentFocusPoints);
                 writer.Write(hero.HeroDeveloper == null ? 0 : hero.HeroDeveloper.UnspentAttributePoints);
                 writer.Flush();
-                return "MPC_PROFILE_2:" + Convert.ToBase64String(memory.ToArray());
+                return "MPC_PROFILE_3:" + Convert.ToBase64String(memory.ToArray());
             }
         }
     }
 
+}
+
+namespace MultiplayerCampaign
+{
+    internal static class MpcPlayerPortraits
+    {
+        private static TaleWorlds.Engine.GauntletUI.GauntletLayer _layer;
+        private static MpcPlayerPortraitsVM _view;
+        private static bool _broken;
+
+        private static System.Collections.Generic.List<Hero> GetOtherPlayers()
+        {
+            var result = new System.Collections.Generic.List<Hero>();
+
+            if (MultiplayerSessionState.IsHost)
+            {
+                var records =
+                    MultiplayerCampaignRebuildLayer.RemoteCampaignPlayerRegistry.Snapshot();
+
+                for (int i = 0; i < records.Length; i++)
+                {
+                    var record = records[i];
+                    Hero hero = record == null ? null : Hero.Find(record.HeroId);
+                    if (hero != null && hero.IsAlive && hero != Hero.MainHero &&
+                        !result.Contains(hero))
+                        result.Add(hero);
+                }
+            }
+            else if (MultiplayerSessionState.IsClient)
+            {
+                string hostPartyId = MultiplayerCampaignRebuildLayer.MpcSession.RemoteHostPartyId;
+                if (!string.IsNullOrWhiteSpace(hostPartyId))
+                {
+                    foreach (MobileParty party in MobileParty.All)
+                    {
+                        if (party == null || !party.IsActive ||
+                            !string.Equals(party.StringId, hostPartyId, StringComparison.Ordinal))
+                            continue;
+
+                        Hero hostHero = party.LeaderHero;
+                        if (hostHero != null && hostHero.IsAlive && hostHero != Hero.MainHero)
+                            result.Add(hostHero);
+                        break;
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        public static void Tick()
+        {
+            if (_broken)
+                return;
+
+            try
+            {
+                SandBox.View.Map.MapScreen mapScreen = SandBox.View.Map.MapScreen.Instance;
+                SandBox.GauntletUI.Map.GauntletMapBasicView mapView =
+                    mapScreen == null ? null :
+                    mapScreen.GetMapView<SandBox.GauntletUI.Map.GauntletMapBasicView>();
+
+                TaleWorlds.Engine.GauntletUI.GauntletLayer layer =
+                    mapView == null ? null : mapView.GauntletNameplateLayer;
+
+                if (layer == null)
+                {
+                    _layer = null;
+                    _view = null;
+                    return;
+                }
+
+                if (layer != _layer)
+                {
+                    _layer = layer;
+                    _view = new MpcPlayerPortraitsVM();
+                    layer.LoadMovie("MpcPlayerPortraits", _view);
+                }
+
+                System.Collections.Generic.List<Hero> heroes = GetOtherPlayers();
+                bool changed = _view.Portraits.Count != heroes.Count;
+                if (!changed)
+                {
+                    for (int i = 0; i < heroes.Count; i++)
+                    {
+                        if (_view.Portraits[i].Hero != heroes[i])
+                        {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (changed)
+                {
+                    _view.Portraits.Clear();
+                    for (int i = 0; i < heroes.Count; i++)
+                        _view.Portraits.Add(new MpcPlayerPortraitVM(heroes[i]));
+                }
+
+                if (ScreenManager.TopScreen != mapScreen)
+                    return;
+
+                float scale = layer.UIContext.Scale;
+                if (scale <= 0f)
+                    return;
+
+                float width = TaleWorlds.Engine.Screen.RealScreenResolutionWidth;
+                float height = TaleWorlds.Engine.Screen.RealScreenResolutionHeight;
+
+                foreach (MpcPlayerPortraitVM portrait in _view.Portraits)
+                    Place(mapScreen, portrait, width, height, scale);
+            }
+            catch (Exception ex)
+            {
+                _broken = true;
+                HostConsole.WriteLine("[!] Player portrait overlay disabled after an error: " + ex);
+            }
+        }
+
+        private static bool TryLocate(Hero hero, out CampaignVec2 at, out string where)
+        {
+            at = default(CampaignVec2);
+            where = null;
+
+            if (hero == null || !hero.IsAlive)
+                return false;
+
+            if (hero.PartyBelongedTo != null &&
+                hero.PartyBelongedTo.CurrentSettlement == null)
+            {
+                at = hero.PartyBelongedTo.Position;
+                where = "on the road";
+                return true;
+            }
+
+            if (hero.PartyBelongedToAsPrisoner != null)
+            {
+                at = hero.PartyBelongedToAsPrisoner.Position;
+                where = "held prisoner";
+                return true;
+            }
+
+            TaleWorlds.CampaignSystem.Settlements.Settlement settlement = hero.CurrentSettlement;
+            if (settlement == null)
+            {
+                settlement = hero.PartyBelongedTo != null
+                    ? hero.PartyBelongedTo.CurrentSettlement
+                    : null;
+                if (settlement == null)
+                    settlement = hero.StayingInSettlement;
+            }
+
+            if (settlement != null)
+            {
+                at = settlement.GatePosition;
+                where = "in " + settlement.Name;
+                return true;
+            }
+
+            if (hero.LastKnownClosestSettlement != null)
+            {
+                at = hero.LastKnownClosestSettlement.GatePosition;
+                where = "last seen near " + hero.LastKnownClosestSettlement.Name;
+                return true;
+            }
+
+            return false;
+        }
+
+        internal static void ShowHero(Hero hero)
+        {
+            SandBox.View.Map.MapScreen map = SandBox.View.Map.MapScreen.Instance;
+            CampaignVec2 at;
+            string where;
+            if (map == null || map.MapCameraView == null || !TryLocate(hero, out at, out where))
+                return;
+
+            map.MapCameraView.FastMoveCameraToPosition(at, false);
+        }
+
+        private static void Place(
+            SandBox.View.Map.MapScreen mapScreen,
+            MpcPlayerPortraitVM portrait,
+            float width,
+            float height,
+            float scale)
+        {
+            if (!TryLocate(portrait.Hero, out var at, out var _))
+            {
+                portrait.IsShown = false;
+                return;
+            }
+
+            float x = 0f;
+            float y = 0f;
+            float depth = 0f;
+            TaleWorlds.MountAndBlade.MBWindowManager.WorldToScreenInsideUsableArea(
+                mapScreen.MapCameraView.Camera,
+                at.AsVec3(),
+                ref x,
+                ref y,
+                ref depth
+            );
+
+            bool behindCamera = depth < 0f;
+            if (!behindCamera && x > 0f && x < width && y > 0f && y < height)
+            {
+                portrait.IsShown = false;
+                return;
+            }
+
+            float centerX = width / 2f;
+            float centerY = height / 2f;
+            float dx = x - centerX;
+            float dy = y - centerY;
+
+            if (behindCamera)
+            {
+                dx = -dx;
+                dy = -dy;
+            }
+
+            if (Math.Abs(dx) < 1f && Math.Abs(dy) < 1f)
+                dy = 1f;
+
+            float limitX = dx >= 0f ? centerX - 210f * scale : centerX - 90f * scale;
+            float limitY = dy >= 0f ? centerY - 200f * scale : centerY - 110f * scale;
+            float factor = Math.Min(
+                limitX / Math.Max(1f, Math.Abs(dx)),
+                limitY / Math.Max(1f, Math.Abs(dy))
+            );
+
+            portrait.X = (centerX + dx * factor) / scale - 60f;
+            portrait.Y = (centerY + dy * factor) / scale - 55f;
+            portrait.IsShown = true;
+        }
+    }
+
+    internal sealed class MpcPlayerPortraitsVM : ViewModel
+    {
+        [DataSourceProperty]
+        public MBBindingList<MpcPlayerPortraitVM> Portraits { get; } =
+            new MBBindingList<MpcPlayerPortraitVM>();
+    }
+
+    internal sealed class MpcPlayerPortraitVM : ViewModel
+    {
+        internal readonly Hero Hero;
+
+        private float _x;
+        private float _y;
+        private bool _isShown;
+
+        [DataSourceProperty]
+        public TaleWorlds.Core.ViewModelCollection.ImageIdentifiers.CharacterImageIdentifierVM Visual { get; }
+
+        [DataSourceProperty]
+        public string Name { get; }
+
+        [DataSourceProperty]
+        public float X
+        {
+            get { return _x; }
+            set
+            {
+                if (Math.Abs(_x - value) > 0.5f)
+                {
+                    _x = value;
+                    OnPropertyChangedWithValue(value, "X");
+                }
+            }
+        }
+
+        [DataSourceProperty]
+        public float Y
+        {
+            get { return _y; }
+            set
+            {
+                if (Math.Abs(_y - value) > 0.5f)
+                {
+                    _y = value;
+                    OnPropertyChangedWithValue(value, "Y");
+                }
+            }
+        }
+
+        [DataSourceProperty]
+        public bool IsShown
+        {
+            get { return _isShown; }
+            set
+            {
+                if (_isShown != value)
+                {
+                    _isShown = value;
+                    OnPropertyChangedWithValue(value, "IsShown");
+                }
+            }
+        }
+
+        public MpcPlayerPortraitVM(Hero hero)
+        {
+            Hero = hero;
+            Visual = new TaleWorlds.Core.ViewModelCollection.ImageIdentifiers.CharacterImageIdentifierVM(
+                CharacterCode.CreateFrom((BasicCharacterObject)hero.CharacterObject)
+            );
+            Name = hero.Name == null ? "Player" : hero.Name.ToString();
+        }
+
+        public void ExecuteGo()
+        {
+            MpcPlayerPortraits.ShowHero(Hero);
+        }
+    }
 }

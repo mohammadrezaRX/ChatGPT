@@ -337,70 +337,6 @@ internal static class FinalNetworkClientPatch
 
 
 
-// ============================================================
-// CAMPAIGN BEHAVIOR SAFE PATCH
-// ============================================================
-
-internal static class CampaignBehaviorSafePatch
-{
-    private static bool _started;
-
-    private static readonly object Sync =
-        new object();
-
-    public static void Start()
-    {
-        lock (Sync)
-        {
-            if (_started)
-            {
-                return;
-            }
-
-            _started =
-                true;
-        }
-
-        FinalCampaignBehaviorBridge
-            .Tick(
-                0f
-            );
-    }
-
-    public static void Tick(
-        float dt)
-    {
-        if (
-            Campaign.Current == null)
-        {
-            return;
-        }
-
-        FinalErrorGuard.Execute(
-            () =>
-            {
-                FinalCampaignNetworkController
-                    .Update(
-                        dt
-                    );
-            }
-        );
-    }
-
-    public static void Stop()
-    {
-        lock (Sync)
-        {
-            _started =
-                false;
-        }
-
-        FinalCampaignNetworkController
-            .Shutdown();
-    }
-}
-
-
 namespace MultiplayerCampaign
 {
 
@@ -542,15 +478,6 @@ namespace MultiplayerCampaign
 
 
 
-    [HarmonyLib.HarmonyPatch(typeof(MultiplayerCampaignSubModule), "OnGameEnd")]
-    internal static class MpcFinalGameEndPatchV2
-    {
-        private static void Postfix()
-        {
-            try { MpcFinalCharacterSystemV2.ResetSelection(); } catch { }
-        }
-    }
-
 }
 
 namespace MultiplayerCampaignRebuildLayer
@@ -618,14 +545,17 @@ namespace MultiplayerCampaignRebuildLayer
             }
         }
 
-        [HarmonyPatch(typeof(MultiplayerCampaignBehavior), "OnCampaignTick")]
-        
-
         [HarmonyPatch(typeof(MultiplayerCampaignSubModule), "OnGameEnd")]
         private static class GameEndPatch
         {
-            private static void Postfix()
+            private static void Postfix(Game game)
             {
+                // OnGameEnd also fires while the guest's old Campaign is being
+                // replaced by the authoritative host save. Do not clear the
+                // newly-bound client's party/sync state for that transition.
+                if (MpcClientCampaignTransfer.ShouldPreserveConnectionOnGameEnd(game))
+                    return;
+
                 MpcNetworkRuntime.Clear();
             }
         }
